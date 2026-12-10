@@ -1,0 +1,64 @@
+# ============================================================
+# SECRET, CREDENTIAL & FILE PRIBADI (DILARANG KERAS DIPUSH)
+# ============================================================
+config.json
+gdrive_token.json
+providers.json
+keys.json
+.env
+.env.*
+Key Drive API/
+*.sxcu
+*secret*.json
+*credentials*.json
+*token*.json
+API-Keys_*.pdf
+
+# ============================================================
+# HASIL BUILD & BINARY KOMPILASI LOKAL
+# ============================================================
+target/
+Rust_version_1.0/target/
+*.exe
+*.pdb
+*.out
+
+# ============================================================
+# RUNTIME STATE, LOG, HISTORY & OUTPUT HASIL UPLOAD
+# ============================================================
+upload_history.json
+*.state.json
+.jinwoo_state/
+output/
+Rust_version_1.0/.jinwoo_state/
+Rust_version_1.0/output/
+Response_*.txt
+JinwooStream_*.json
+
+# ============================================================
+# FILE MEDIA BESAR, ARSIP BATCH & DOKUMENTASI PDF PRIBADI
+# ============================================================
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.webm
+*.rar
+*.zip
+*.7z
+*.tar
+*.gz
+*.pdf
+Go_version_1.0/Dokumentasi API/
+mux.mjs
+
+# ============================================================
+# FILE SISTEM OS & EDITOR
+# ============================================================
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.vscode/
+.idea/

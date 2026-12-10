@@ -1,0 +1,66 @@
+# JinwooUploader (Rust Edition v2.0)
+
+CLI uploader lintas platform (**Windows & Linux**) untuk workflow **Episode (`.mp4` -> `.mkv`)** dan **Batch (`.rar`/`.zip`/arsip)** secara otomatis dengan sistem failover multi-host dan output manifest `.json` siap pakai untuk **JinwooStream**.
+
+## Fitur Utama
+
+- **Integrasi `MirrorUploadX` + Resumable Chunked Upload (maks 5 GiB):**
+  - Mendukung upload stabil berbasis chunk + resume otomatis jika koneksi putus.
+  - Menampilkan status distribusi tiap host secara *real-time* di CLI.
+  - Otomatis menyertakan `mirroredto` (`Mirrored.to`) untuk file `<= 1 GiB` sebagai rescue `Vidara` bila `MirrorUploadX` gagal di host tersebut.
+  - Rotasi key otomatis (`MirrorUploadX` -> `MirrorUploadXBackup`) dan **Failover Otomatis ke `Mirrored.to` (Mode 3 Server)** bila `MirrorUploadX` gangguan atau kuota harian habis.
+- **Routing Streaming 6 Server (Mode Normal `MirrorUploadX`):**
+  - **MP4:** Server 1 (`byse -> vidara -> streamorigin -> uqload -> earnvids -> voe -> gdplayer`), Server 2 (deduplikasi), Server 3 (`abyss` / Hydrax via Google Drive).
+  - **MKV:** Server 4 (`vidara -> byse -> streamorigin -> uqload -> earnvids -> voe -> gdplayer`), Server 5 (`streamorigin -> byse -> vidara -> ...`), Server 6 (`byse -> vidara -> streamorigin -> ...`).
+- **Preset Download Terurut:** `Mirror` (`MirrorUploadX` / `Mirrored.to`) -> `Acefile` -> `FilePress` -> `GDShare` (dengan opsi pemendek `Ouo.io`).
+- **Dukungan Lintas Platform (Windows 10/11 & Linux Native):**
+  - **Dialog File/Folder/Save As:** Win32 native di Windows; `zenity` / `kdialog` / `yad` di desktop Linux (X11 & Wayland) dengan fallback input manual / drag-and-drop (`"..."`, `'\''`, `\ `, URI `file://`).
+  - **Anti-Sleep & Aksi `When Done`:** Win32 `SetThreadExecutionState` / `SetSuspendState` / `shutdown` di Windows; `systemd-inhibit` + `systemctl` (`poweroff`, `suspend`, `hibernate`) + `loginctl` (`lock-session`, `terminate-session`) di Linux.
+  - **Login OAuth Google Drive:** Otomatis membuka browser via `rundll32` (Windows) atau `xdg-open` (Linux) dan mendukung normalisasi path kredensial `Key Drive API\client_secret.json` maupun `Key Drive API/client_secret.json`.
+
+---
+
+## Cara Menggunakan (Windows & Linux)
+
+### 1. Download Binary Siap Pakai
+Unduh binary sesuai sistem operasi dari halaman **[GitHub Releases](https://github.com/v1-muhammad-anwar-ismail/JinwooUploader/releases)**:
+- **Windows:** `jinwoo-uploader-windows-x86_64.exe` (atau ekstrak `jinwoo-uploader-windows-x86_64.zip`)
+- **Linux (Ubuntu/Fedora/Arch/CachyOS/EndeavourOS/Mint):** `jinwoo-uploader-linux-x86_64` (atau ekstrak `jinwoo-uploader-linux-x86_64.tar.gz`)
+
+Pada **Linux**, beri izin eksekusi terlebih dahulu:
+```bash
+chmod +x jinwoo-uploader-linux-x86_64
+./jinwoo-uploader-linux-x86_64
+```
+*(Opsional untuk dialog browse file GUI di Linux)*: pastikan `zenity` (GNOME/XFCE/Cinnamon) atau `kdialog` (KDE Plasma) terpasang, misalnya:
+- **Ubuntu / Pop!_OS / Mint:** `sudo apt install zenity`
+- **Fedora:** `sudo dnf install zenity`
+- **Arch / CachyOS / EndeavourOS:** `sudo pacman -S zenity` (atau `kdialog` untuk KDE Plasma)
+
+### 2. Konfigurasi `config.json`
+Salin template [`Rust_version_1.0/config.example.json`](Rust_version_1.0/config.example.json) menjadi `config.json` di folder kerja yang sama dengan executable, lalu isi API Key & cookie Anda (file `config.json`, `gdrive_token.json`, `.env`, dan folder `Key Drive API/` sengaja di-ignore dari Git demi keamanan).
+
+---
+
+## Build dari Source
+
+```bash
+cd Rust_version_1.0
+cargo test
+cargo build --release
+```
+Hasil kompilasi:
+- Windows: `Rust_version_1.0/target/release/jinwoo-uploader.exe`
+- Linux: `Rust_version_1.0/target/release/jinwoo-uploader`
+
+---
+
+## Rilis Otomatis ke Halaman Releases GitHub
+
+Repositori ini dilengkapi workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) yang otomatis menguji & meng-compile **Windows `.exe`** maupun **Linux `x86_64` binary** lalu mengunggahnya ke halaman **Releases**:
+
+```bash
+git tag v2.0.0
+git push origin v2.0.0
+```
+Atau jalankan manual melalui tab **Actions -> Build, Test & Release -> Run workflow** dengan mengisi `release_tag`.

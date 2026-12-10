@@ -1,0 +1,11 @@
+/target/
+config.json
+gdrive_token.json
+upload_history.json
+*.state.json
+.jinwoo_state/
+output/
+*.exe
+*.pdb
+.env
+.env.*

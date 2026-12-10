@@ -1,0 +1,45 @@
+{
+  "api_keys": {
+    "MirrorUploadX": "",
+    "MirrorUploadXBackup": "",
+    "Mirrored.to": "",
+    "Byse": "",
+    "Vidara": "",
+    "Voe": "",
+    "Hydrax": "",
+    "FilePress": "",
+    "FilePressBaseUrl": "https://filebee.live",
+    "GoogleDrive": "path/to/client_secret.json",
+    "Ouo.io": ""
+  },
+  "web_sessions": {
+    "mirrored_cookie": "",
+    "abyss_cookie": "",
+    "acefile_cookie": ""
+  },
+  "embed_domains": {
+    "byse": "https://bysewihe.com/e",
+    "vidara": "https://vidaraa.cc/e",
+    "streamorigin": "https://embedorigin.cc/e",
+    "uqload": "https://uqload.vc",
+    "earnvids": "https://morencius.com/embed",
+    "voe": "https://voe.sx/e",
+    "abyss": "https://player.abyssplayer.com",
+    "gdplayer": "https://gdplayer.vip"
+  },
+  "upload_settings": {
+    "chunk_size_mb": 32,
+    "max_retries_per_chunk": 8,
+    "stall_timeout_secs": 120,
+    "tcp_keepalive_secs": 30,
+    "force_ipv4": true,
+    "gdrive_folder_name": "Anime",
+    "mirrored_poll_timeout_secs": 300,
+    "mirrored_poll_interval_secs": 15,
+    "mux_poll_timeout_secs": 180,
+    "mux_poll_interval_secs": 4,
+    "max_concurrent_uploads": 1,
+    "min_upload_speed_kbps": 150,
+    "low_speed_window_secs": 60
+  }
+}

@@ -1,0 +1,116 @@
+name: Build, Test & Release
+
+on:
+  push:
+    branches: ["main", "master"]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Opsional: Nama tag rilis untuk membuat GitHub Release (contoh: v2.0.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-build:
+    name: ${{ matrix.os_label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os_label: Linux (x86_64)
+            runs_on: ubuntu-latest
+            artifact_name: jinwoo-uploader-linux-x86_64
+            bin_path: Rust_version_1.0/target/release/jinwoo-uploader
+            out_bin: jinwoo-uploader-linux-x86_64
+          - os_label: Windows (x86_64)
+            runs_on: windows-latest
+            artifact_name: jinwoo-uploader-windows-x86_64
+            bin_path: Rust_version_1.0/target/release/jinwoo-uploader.exe
+            out_bin: jinwoo-uploader-windows-x86_64.exe
+
+    runs-on: ${{ matrix.runs_on }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Rust_version_1.0
+
+      - name: Run unit & integration tests
+        run: cargo test --manifest-path Rust_version_1.0/Cargo.toml
+
+      - name: Build release binary
+        run: cargo build --manifest-path Rust_version_1.0/Cargo.toml --release
+
+      - name: Package release assets (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p dist staging
+          cp "${{ matrix.bin_path }}" "dist/${{ matrix.out_bin }}"
+          chmod +x "dist/${{ matrix.out_bin }}"
+          cp "${{ matrix.bin_path }}" staging/jinwoo-uploader
+          chmod +x staging/jinwoo-uploader
+          cp Rust_version_1.0/config.example.json staging/config.example.json
+          cp README.md staging/README.md
+          tar -czf "dist/${{ matrix.artifact_name }}.tar.gz" -C staging .
+          sha256sum "dist/${{ matrix.out_bin }}" "dist/${{ matrix.artifact_name }}.tar.gz" > dist/SHA256SUMS-linux.txt
+
+      - name: Package release assets (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, staging | Out-Null
+          Copy-Item "${{ matrix.bin_path }}" "dist/${{ matrix.out_bin }}" -Force
+          Copy-Item "${{ matrix.bin_path }}" "staging/jinwoo-uploader.exe" -Force
+          Copy-Item "Rust_version_1.0/config.example.json" "staging/config.example.json" -Force
+          Copy-Item "README.md" "staging/README.md" -Force
+          Compress-Archive -Path "staging/*" -DestinationPath "dist/${{ matrix.artifact_name }}.zip" -Force
+          $h1 = (Get-FileHash "dist/${{ matrix.out_bin }}" -Algorithm SHA256).Hash.ToLower()
+          $h2 = (Get-FileHash "dist/${{ matrix.artifact_name }}.zip" -Algorithm SHA256).Hash.ToLower()
+          @("$h1  ${{ matrix.out_bin }}", "$h2  ${{ matrix.artifact_name }}.zip") | Set-Content -Path "dist/SHA256SUMS-windows.txt"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: dist/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: test-and-build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Prepare release files
+        shell: bash
+        run: |
+          mkdir -p release_files
+          find artifacts -type f ! -name 'SHA256SUMS-*.txt' -exec cp {} release_files/ \;
+          cat artifacts/*/SHA256SUMS-*.txt > release_files/SHA256SUMS.txt
+          ls -lh release_files
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          name: JinwooUploader ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          generate_release_notes: true
+          files: |
+            release_files/*
