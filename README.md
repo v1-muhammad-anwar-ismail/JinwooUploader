@@ -54,13 +54,3 @@ Hasil kompilasi:
 - Linux: `Rust_version_1.0/target/release/jinwoo-uploader`
 
 ---
-
-## Rilis Otomatis ke Halaman Releases GitHub
-
-Repositori ini dilengkapi workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) yang otomatis menguji & meng-compile **Windows `.exe`** maupun **Linux `x86_64` binary** lalu mengunggahnya ke halaman **Releases**:
-
-```bash
-git tag v2.0.0
-git push origin v2.0.0
-```
-Atau jalankan manual melalui tab **Actions -> Build, Test & Release -> Run workflow** dengan mengisi `release_tag`.
