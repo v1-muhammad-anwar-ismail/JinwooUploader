@@ -1,6 +1,6 @@
-# JinwooUploader (Rust Edition v2.0)
+# JinwooUploader (Rust Edition v2.0.1)
 
-CLI uploader lintas platform (**Windows & Linux**) untuk workflow **Episode (`.mp4` -> `.mkv`)** dan **Batch (`.rar`/`.zip`/arsip)** secara otomatis dengan sistem failover multi-host dan output manifest `.json` siap pakai untuk **JinwooStream**.
+CLI uploader lintas platform (**Windows & Linux**) untuk workflow **Episode (`.mkv` -> `.mp4`)** dan **Batch (`.rar`/`.zip`/arsip, `MKV` -> `MP4`)** secara otomatis dengan sistem failover multi-host dan output manifest `.json` siap pakai untuk **JinwooStream**.
 
 ## Fitur Utama
 
@@ -60,7 +60,7 @@ Hasil kompilasi:
 Repositori ini dilengkapi workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) yang otomatis menguji & meng-compile **Windows `.exe`** maupun **Linux `x86_64` binary** lalu mengunggahnya ke halaman **Releases**:
 
 ```bash
-git tag v2.0.0
-git push origin v2.0.0
+git tag v2.0.1
+git push origin v2.0.1
 ```
 Atau jalankan manual melalui tab **Actions -> Build, Test & Release -> Run workflow** dengan mengisi `release_tag`.

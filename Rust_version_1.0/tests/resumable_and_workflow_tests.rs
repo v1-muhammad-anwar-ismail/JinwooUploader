@@ -839,7 +839,7 @@ fn test_unlimited_mp4_mkv_episode_pairing_and_multi_drag() {
     assert_eq!(jobs[0].mkv_path.as_ref().unwrap(), &files[2]);
     assert_eq!(jobs[1].mp4_path.as_ref().unwrap(), &files[1]);
     assert_eq!(jobs[1].mkv_path.as_ref().unwrap(), &files[3]);
-    // Even if Ep 09 MKV was dragged before Ep 09 MP4, both pair into Ep #3 and MP4 executes first.
+    // Even if Ep 09 MKV was dragged before Ep 09 MP4, both pair into Ep #3 and MKV executes first.
     assert_eq!(jobs[2].mp4_path.as_ref().unwrap(), &files[5]);
     assert_eq!(jobs[2].mkv_path.as_ref().unwrap(), &files[4]);
 

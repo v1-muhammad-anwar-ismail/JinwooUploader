@@ -850,7 +850,7 @@ async fn test_ouo_uses_non_browser_api_user_agent_and_retries_dropped_sockets() 
 }
 
 #[tokio::test]
-async fn test_paired_mp4_before_mkv_routing_and_download_order() {
+async fn test_paired_mkv_before_mp4_routing_and_download_order() {
     let guard = TempDirGuard::new("jinwoo_paired_routing");
     let hist_path = guard.0.join("history.json");
     let mp4_path = guard.0.join("JinwooStream_Pipe_01_1080p_DubJP_SubID.mp4");
@@ -904,7 +904,7 @@ async fn test_paired_mp4_before_mkv_routing_and_download_order() {
                         http_json(
                             "200 OK",
                             &format!(
-                                r#"{{"status":1,"message":{{"file_id":"MP4MIR1","full_url":"{}/files/MP4MIR1/Ep01.mp4_links"}}}}"#,
+                                r#"{{"status":1,"message":{{"file_id":"MKVMIR2","full_url":"{}/files/MKVMIR2/Ep01.mkv_links"}}}}"#,
                                 b
                             ),
                         )
@@ -912,7 +912,7 @@ async fn test_paired_mp4_before_mkv_routing_and_download_order() {
                         http_json(
                             "200 OK",
                             &format!(
-                                r#"{{"status":1,"message":{{"file_id":"MKVMIR2","full_url":"{}/files/MKVMIR2/Ep01.mkv_links"}}}}"#,
+                                r#"{{"status":1,"message":{{"file_id":"MP4MIR1","full_url":"{}/files/MP4MIR1/Ep01.mp4_links"}}}}"#,
                                 b
                             ),
                         )
@@ -1008,13 +1008,13 @@ async fn test_paired_mp4_before_mkv_routing_and_download_order() {
         .await
         .unwrap();
 
-    // 1. Execution order is cleanly MP4 -> MKV
+    // 1. Execution order is cleanly MKV -> MP4
     {
         let evs = events.lock().unwrap();
-        let pos_mp4_mir = evs.iter().position(|e| e == "mirror_upload:MP4").unwrap();
-        let pos_mp4_fp = evs.iter().position(|e| e == "filepress_add:MP4").unwrap();
         let pos_mkv_mir = evs.iter().position(|e| e == "mirror_upload:MKV").unwrap();
-        assert!(pos_mp4_mir < pos_mp4_fp && pos_mp4_fp < pos_mkv_mir, "Unexpected order: {:?}", *evs);
+        let pos_mkv_fp = evs.iter().position(|e| e == "filepress_add:MKV").unwrap();
+        let pos_mp4_mir = evs.iter().position(|e| e == "mirror_upload:MP4").unwrap();
+        assert!(pos_mkv_mir < pos_mkv_fp && pos_mkv_fp < pos_mp4_mir, "Unexpected order: {:?}", *evs);
     }
 
     // 2. FilePress is strictly used for Download Links (isAutoUploadToStream=false), never streaming
@@ -1079,9 +1079,11 @@ async fn test_mirroruploadx_resumable_polling_rescue_6_server_episode_and_failov
 
     let mux_sess_seq = Arc::new(AtomicUsize::new(0));
     let mux_poll_mp4 = Arc::new(AtomicUsize::new(0));
+    let mux_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let failover_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sess_seq_srv = Arc::clone(&mux_sess_seq);
     let poll_mp4_srv = Arc::clone(&mux_poll_mp4);
+    let mux_ev_srv = Arc::clone(&mux_events);
     let failover_srv = Arc::clone(&failover_mode);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1096,6 +1098,7 @@ async fn test_mirroruploadx_resumable_polling_rescue_6_server_episode_and_failov
             };
             let seq_s = Arc::clone(&sess_seq_srv);
             let p_mp4 = Arc::clone(&poll_mp4_srv);
+            let m_ev = Arc::clone(&mux_ev_srv);
             let fo = Arc::clone(&failover_srv);
             let b = base_srv.clone();
             tokio::spawn(async move {
@@ -1113,10 +1116,13 @@ async fn test_mirroruploadx_resumable_polling_rescue_6_server_episode_and_failov
                         let size_bytes = v["sizeBytes"].as_u64().unwrap_or(0);
                         let _n = seq_s.fetch_add(1, Ordering::SeqCst) + 1;
                         let sid = if fname.ends_with(".mp4") {
+                            m_ev.lock().unwrap().push("mux_upload:MP4".to_string());
                             "sess_mp4"
                         } else if fname.ends_with(".mkv") {
+                            m_ev.lock().unwrap().push("mux_upload:MKV".to_string());
                             "sess_mkv"
                         } else {
+                            m_ev.lock().unwrap().push("mux_upload:BATCH".to_string());
                             "sess_batch"
                         };
                         http_json(
@@ -1311,6 +1317,14 @@ async fn test_mirroruploadx_resumable_polling_rescue_6_server_episode_and_failov
     let res = run_episode_workflow_interactive_with_clients(&clients, &mut cfg, job, &hist_path)
         .await
         .unwrap();
+
+    // Verify MKV executes BEFORE MP4 in MirrorUploadX mode
+    {
+        let evs = mux_events.lock().unwrap();
+        let pos_mkv = evs.iter().position(|e| e == "mux_upload:MKV").unwrap();
+        let pos_mp4 = evs.iter().position(|e| e == "mux_upload:MP4").unwrap();
+        assert!(pos_mkv < pos_mp4, "Expected MKV before MP4 in MUX flow, got: {:?}", *evs);
+    }
 
     let expected_title = format!("JinwooStream_MUXE2E_{}_01", uid_tag);
     assert_eq!(res.manifest.title, expected_title);

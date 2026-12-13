@@ -97,7 +97,7 @@ async fn run_cli() -> anyhow::Result<()> {
         );
         println!(
             "{}",
-            style("   JINWOO UPLOADER v2.0  •  RUST EDITION")
+            style("   JINWOO UPLOADER v2.0.1  •  RUST EDITION")
                 .cyan()
                 .bold()
         );
@@ -107,7 +107,7 @@ async fn run_cli() -> anyhow::Result<()> {
         );
 
         let options = [
-            "Upload Episode (Unlimited MP4 -> MKV Otomatis)",
+            "Upload Episode (Unlimited MKV -> MP4 Otomatis)",
             "Upload Batch Ratusan GB (Google Drive Resumable + Acefile + Ouo.io)",
             "Lihat Histori Upload",
             "Kelola Konfigurasi & API Key",
@@ -291,7 +291,7 @@ async fn handle_episode_menu(cfg: &mut AppConfig) -> anyhow::Result<WhenDoneActi
         "  {} Tekan Enter kosong / ketik {}  →  Lanjut pilih mode upload ({})",
         style("•").green(),
         style("selesai").cyan().bold(),
-        style("MP4 -> MKV otomatis").dim()
+        style("MKV -> MP4 otomatis").dim()
     );
 
     let collected = collect_unlimited_files(
@@ -312,21 +312,21 @@ async fn handle_episode_menu(cfg: &mut AppConfig) -> anyhow::Result<WhenDoneActi
     println!(
         "\n{}",
         style(format!(
-            "=== ANTRIAN {} EPISODE SIAP DIUPLOAD (MP4 -> MKV) ===",
+            "=== ANTRIAN {} EPISODE SIAP DIUPLOAD (MKV -> MP4) ===",
             jobs.len()
         ))
         .cyan()
         .bold()
     );
     for (idx, job) in jobs.iter().enumerate() {
-        let mp4_lbl = job
-            .mp4_path
+        let mkv_lbl = job
+            .mkv_path
             .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
             .unwrap_or("-");
-        let mkv_lbl = job
-            .mkv_path
+        let mp4_lbl = job
+            .mp4_path
             .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
@@ -334,10 +334,10 @@ async fn handle_episode_menu(cfg: &mut AppConfig) -> anyhow::Result<WhenDoneActi
         println!(
             "  {} {} {}  →  {} {}",
             style(format!("[Ep {}]", idx + 1)).cyan().bold(),
-            style("MP4:").cyan(),
-            mp4_lbl,
             style("MKV:").cyan(),
-            mkv_lbl
+            mkv_lbl,
+            style("MP4:").cyan(),
+            mp4_lbl
         );
     }
 
@@ -397,10 +397,10 @@ async fn handle_batch_menu(cfg: &mut AppConfig) -> anyhow::Result<WhenDoneAction
             .bold()
     );
     println!(
-        "  {} Pasangan {} & {} diproses berurutan per paket (MP4 -> MKV).",
+        "  {} Pasangan {} & {} diproses berurutan per paket (MKV -> MP4).",
         style("•").green(),
-        style("_Mp4.rar").cyan(),
-        style("_Mkv.rar").cyan()
+        style("_Mkv.rar").cyan(),
+        style("_Mp4.rar").cyan()
     );
     println!(
         "  {} Ketik {} / {} untuk pilih banyak file, atau {} / {} untuk scan folder OS.",
@@ -426,21 +426,21 @@ async fn handle_batch_menu(cfg: &mut AppConfig) -> anyhow::Result<WhenDoneAction
     println!(
         "\n{}",
         style(format!(
-            "=== ANTRIAN {} PAKET BATCH SIAP DIUPLOAD (MP4 -> MKV) ===",
+            "=== ANTRIAN {} PAKET BATCH SIAP DIUPLOAD (MKV -> MP4) ===",
             jobs.len()
         ))
         .cyan()
         .bold()
     );
     for (idx, job) in jobs.iter().enumerate() {
-        let mp4_lbl = job
-            .mp4_path
+        let mkv_lbl = job
+            .mkv_path
             .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
             .unwrap_or("-");
-        let mkv_lbl = job
-            .mkv_path
+        let mp4_lbl = job
+            .mp4_path
             .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
@@ -449,10 +449,10 @@ async fn handle_batch_menu(cfg: &mut AppConfig) -> anyhow::Result<WhenDoneAction
             println!(
                 "  {} {} {}  →  {} {}",
                 style(format!("[Batch {}]", idx + 1)).cyan().bold(),
-                style("MP4:").cyan(),
-                mp4_lbl,
                 style("MKV:").cyan(),
-                mkv_lbl
+                mkv_lbl,
+                style("MP4:").cyan(),
+                mp4_lbl
             );
         } else {
             let extra_names: Vec<&str> = job
@@ -463,10 +463,10 @@ async fn handle_batch_menu(cfg: &mut AppConfig) -> anyhow::Result<WhenDoneAction
             println!(
                 "  {} {} {}  →  {} {}  |  {} {}",
                 style(format!("[Batch {}]", idx + 1)).cyan().bold(),
-                style("MP4:").cyan(),
-                mp4_lbl,
                 style("MKV:").cyan(),
                 mkv_lbl,
+                style("MP4:").cyan(),
+                mp4_lbl,
                 style("File:").cyan(),
                 extra_names.join(", ")
             );

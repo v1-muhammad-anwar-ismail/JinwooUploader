@@ -665,7 +665,7 @@ fn normalized_episode_pair_key(path: &Path) -> String {
 }
 
 /// Pairs an unlimited list of `.mp4` and `.mkv` files by episode key while preserving arrival order.
-/// When both `.mp4` and `.mkv` exist for an episode, `run_episode_workflow` processes `MP4 -> MKV` sequentially.
+/// When both `.mkv` and `.mp4` exist for an episode, `run_episode_workflow` processes `MKV -> MP4` sequentially.
 pub fn pair_episode_files(files: &[PathBuf], allow_interactive_fallback: bool) -> Vec<EpisodeJobInput> {
     let mut keys: Vec<String> = Vec::new();
     let mut jobs: Vec<EpisodeJobInput> = Vec::new();
@@ -719,8 +719,8 @@ pub fn pair_episode_files(files: &[PathBuf], allow_interactive_fallback: bool) -
     jobs
 }
 
-/// Pairs unlimited batch files (e.g. `..._Mp4.rar` + `..._Mkv.rar`) by normalized title/range key,
-/// so each pair completes MP4 -> MKV and emits its own JSON/MD immediately without waiting for other batches.
+/// Pairs unlimited batch files (e.g. `..._Mkv.rar` + `..._Mp4.rar`) by normalized title/range key,
+/// so each pair completes MKV -> MP4 and emits its own JSON/MD immediately without waiting for other batches.
 pub fn pair_batch_files(files: &[PathBuf], allow_interactive_fallback: bool) -> Vec<BatchGroupJob> {
     let mut keys: Vec<String> = Vec::new();
     let mut jobs: Vec<BatchGroupJob> = Vec::new();
@@ -810,7 +810,7 @@ fn print_job_banner(kind: &str, idx: usize, total: usize, label: &str, flow_hint
 }
 
 pub fn print_episode_banner(ep_no: usize, total: usize, label: &str) {
-    print_job_banner("Episode", ep_no, total, label, "(MP4 -> MKV)");
+    print_job_banner("Episode", ep_no, total, label, "(MKV -> MP4)");
 }
 
 pub fn print_batch_banner(batch_no: usize, total: usize, label: &str) {
@@ -818,7 +818,7 @@ pub fn print_batch_banner(batch_no: usize, total: usize, label: &str) {
 }
 
 /// Executes an unlimited queue of episodes strictly in alternating order:
-/// Episode 1 (MP4 -> MKV) -> Episode 2 (MP4 -> MKV) -> ... until all episodes finish.
+/// Episode 1 (MKV -> MP4) -> Episode 2 (MKV -> MP4) -> ... until all episodes finish.
 pub async fn run_episode_queue(
     cfg: &AppConfig,
     jobs: Vec<EpisodeJobInput>,
@@ -1291,166 +1291,7 @@ pub async fn run_episode_workflow_interactive_with_clients(
     let mut use_6_server_mux_mode = true;
 
     // =========================================================
-    // TAHAP 1: PROCESS MP4
-    // - Mode MirrorUploadX (Server 1-3 MP4): Server 1 (Byse->...), Server 2 (Vidara->...), Server 3 (Hydrax)
-    // - Mode Fallback Mirrored.to (Server 1-3 total): Server 1 (Byse->Vidara->Voe->GDPlayer), Server 3 (Hydrax)
-    // =========================================================
-    if let Some(mp4_path) = &job.mp4_path {
-        let mp4_prep = prepare_media_source(
-            &clients,
-            cfg,
-            &mp,
-            hist_path,
-            mp4_path,
-            "MP4",
-            mirroruploadx::MuxRole::Mp4,
-            &mut warnings,
-        )
-        .await?;
-
-        if !mp4_prep.used_mirror_upload_x {
-            use_6_server_mux_mode = false;
-        }
-        mp4_used_mux = mp4_prep.used_mirror_upload_x;
-
-        if derived_title.is_none() {
-            derived_title = Some(mp4_prep.parsed.clean_title.clone());
-        }
-        mp4_mirror_url = mp4_prep.mirror_url.clone();
-        mp4_gdrive_url = mp4_prep.gdrive_url.clone();
-        mp4_gdrive_was_pending = mp4_prep.gdrive_was_pending;
-        mp4_file_name = Some(mp4_prep.file_name.clone());
-        mp4_file_size = mp4_prep.file_size;
-        mp4_dub_sub = Some((mp4_prep.parsed.dub.clone(), mp4_prep.parsed.sub.clone()));
-
-        let mut mp4_used: HashSet<String> = HashSet::new();
-        let mut mp4_direct_attempted: HashSet<String> = HashSet::new();
-
-        let s1_chain = if use_6_server_mux_mode {
-            SERVER_1_MUX_CHAIN
-        } else {
-            LEGACY_S1_CHAIN
-        };
-        let s1_out = resolve_server_with_chain(
-            "Server 1",
-            s1_chain,
-            &clients,
-            cfg,
-            &mp,
-            &mp4_prep.file_path,
-            &mp4_prep.file_name,
-            mp4_prep.file_size,
-            mp4_prep.byse_skipped,
-            &mp4_prep.mirror_hosts,
-            mp4_prep.gdrive_url.as_deref(),
-            &mut mp4_used,
-            &mut mp4_direct_attempted,
-            &mut warnings,
-        )
-        .await;
-
-        if let Some((prov, embed_url)) = s1_out.server {
-            mp4_has_server_1 = true;
-            record_streaming_server_hit(
-                hist_path,
-                &mp4_prep.file_name,
-                mp4_prep.file_size,
-                "Server 1",
-                &mp4_prep.parsed.dub,
-                &mp4_prep.parsed.sub,
-                prov,
-                embed_url,
-                &mut servers,
-            )
-            .await;
-        }
-
-        if use_6_server_mux_mode {
-            let s2_out = resolve_server_with_chain(
-                "Server 2",
-                SERVER_2_MUX_CHAIN,
-                &clients,
-                cfg,
-                &mp,
-                &mp4_prep.file_path,
-                &mp4_prep.file_name,
-                mp4_prep.file_size,
-                mp4_prep.byse_skipped,
-                &mp4_prep.mirror_hosts,
-                mp4_prep.gdrive_url.as_deref(),
-                &mut mp4_used,
-                &mut mp4_direct_attempted,
-                &mut warnings,
-            )
-            .await;
-
-            if let Some((prov, embed_url)) = s2_out.server {
-                record_streaming_server_hit(
-                    hist_path,
-                    &mp4_prep.file_name,
-                    mp4_prep.file_size,
-                    "Server 2",
-                    &mp4_prep.parsed.dub,
-                    &mp4_prep.parsed.sub,
-                    prov,
-                    embed_url,
-                    &mut servers,
-                )
-                .await;
-            }
-        }
-
-        let s3_url = resolve_server_3_abyss(
-            &clients,
-            cfg,
-            &mp,
-            &mp4_prep.file_path,
-            &mp4_prep.file_name,
-            mp4_prep.file_size,
-            mp4_prep.gdrive_url.as_deref(),
-            &mut warnings,
-        )
-        .await;
-
-        if let Some(url) = s3_url {
-            mp4_has_server_3 = true;
-            record_streaming_server_hit(
-                hist_path,
-                &mp4_prep.file_name,
-                mp4_prep.file_size,
-                "Server 3",
-                &mp4_prep.parsed.dub,
-                &mp4_prep.parsed.sub,
-                "abyss".to_string(),
-                url,
-                &mut servers,
-            )
-            .await;
-        }
-
-        let mp4_group = build_episode_download_group(
-            &clients,
-            cfg,
-            hist_path,
-            ouo_key.as_deref(),
-            &mp4_prep,
-            DriveCopyLinkOptions {
-                include_filepress: true,
-                pre_filepress_url: None,
-            },
-            job.allow_interactive_fallback,
-            &mut skipped_prompts,
-            &mut raw_pending_copies,
-            &mut cookie_updated,
-            &mut warnings,
-        )
-        .await;
-        downloads.push(mp4_group);
-        mp4_download_group_idx = Some(downloads.len() - 1);
-    }
-
-    // =========================================================
-    // TAHAP 2: PROCESS MKV
+    // TAHAP 1: PROCESS MKV TERLEBIH DAHULU
     // - Mode MirrorUploadX (Server 4-6 MKV): Server 4 (Vidara->...), Server 5 (StreamOrigin->...), Server 6 (Byse->...)
     // - Mode Fallback Mirrored.to (Server 1-3 total): Server 2 (Vidara->Byse->Voe->GDPlayer)
     // =========================================================
@@ -1467,7 +1308,7 @@ pub async fn run_episode_workflow_interactive_with_clients(
         )
         .await?;
 
-        if job.mp4_path.is_none() && !mkv_prep.used_mirror_upload_x {
+        if !mkv_prep.used_mirror_upload_x {
             use_6_server_mux_mode = false;
         }
 
@@ -1570,6 +1411,163 @@ pub async fn run_episode_workflow_interactive_with_clients(
         )
         .await;
         downloads.push(mkv_group);
+    }
+
+    // =========================================================
+    // TAHAP 2: PROCESS MP4
+    // - Mode MirrorUploadX (Server 1-3 MP4): Server 1 (Byse->...), Server 2 (Vidara->...), Server 3 (Hydrax)
+    // - Mode Fallback Mirrored.to (Server 1-3 total): Server 1 (Byse->Vidara->Voe->GDPlayer), Server 3 (Hydrax)
+    // =========================================================
+    if let Some(mp4_path) = &job.mp4_path {
+        let mp4_prep = prepare_media_source(
+            &clients,
+            cfg,
+            &mp,
+            hist_path,
+            mp4_path,
+            "MP4",
+            mirroruploadx::MuxRole::Mp4,
+            &mut warnings,
+        )
+        .await?;
+
+        let mp4_is_mux = use_6_server_mux_mode && mp4_prep.used_mirror_upload_x;
+        mp4_used_mux = mp4_prep.used_mirror_upload_x;
+
+        if derived_title.is_none() {
+            derived_title = Some(mp4_prep.parsed.clean_title.clone());
+        }
+        mp4_mirror_url = mp4_prep.mirror_url.clone();
+        mp4_gdrive_url = mp4_prep.gdrive_url.clone();
+        mp4_gdrive_was_pending = mp4_prep.gdrive_was_pending;
+        mp4_file_name = Some(mp4_prep.file_name.clone());
+        mp4_file_size = mp4_prep.file_size;
+        mp4_dub_sub = Some((mp4_prep.parsed.dub.clone(), mp4_prep.parsed.sub.clone()));
+
+        let mut mp4_used: HashSet<String> = HashSet::new();
+        let mut mp4_direct_attempted: HashSet<String> = HashSet::new();
+
+        let s1_chain = if mp4_is_mux {
+            SERVER_1_MUX_CHAIN
+        } else {
+            LEGACY_S1_CHAIN
+        };
+        let s1_out = resolve_server_with_chain(
+            "Server 1",
+            s1_chain,
+            &clients,
+            cfg,
+            &mp,
+            &mp4_prep.file_path,
+            &mp4_prep.file_name,
+            mp4_prep.file_size,
+            mp4_prep.byse_skipped,
+            &mp4_prep.mirror_hosts,
+            mp4_prep.gdrive_url.as_deref(),
+            &mut mp4_used,
+            &mut mp4_direct_attempted,
+            &mut warnings,
+        )
+        .await;
+
+        if let Some((prov, embed_url)) = s1_out.server {
+            mp4_has_server_1 = true;
+            record_streaming_server_hit(
+                hist_path,
+                &mp4_prep.file_name,
+                mp4_prep.file_size,
+                "Server 1",
+                &mp4_prep.parsed.dub,
+                &mp4_prep.parsed.sub,
+                prov,
+                embed_url,
+                &mut servers,
+            )
+            .await;
+        }
+
+        if mp4_is_mux {
+            let s2_out = resolve_server_with_chain(
+                "Server 2",
+                SERVER_2_MUX_CHAIN,
+                &clients,
+                cfg,
+                &mp,
+                &mp4_prep.file_path,
+                &mp4_prep.file_name,
+                mp4_prep.file_size,
+                mp4_prep.byse_skipped,
+                &mp4_prep.mirror_hosts,
+                mp4_prep.gdrive_url.as_deref(),
+                &mut mp4_used,
+                &mut mp4_direct_attempted,
+                &mut warnings,
+            )
+            .await;
+
+            if let Some((prov, embed_url)) = s2_out.server {
+                record_streaming_server_hit(
+                    hist_path,
+                    &mp4_prep.file_name,
+                    mp4_prep.file_size,
+                    "Server 2",
+                    &mp4_prep.parsed.dub,
+                    &mp4_prep.parsed.sub,
+                    prov,
+                    embed_url,
+                    &mut servers,
+                )
+                .await;
+            }
+        }
+
+        let s3_url = resolve_server_3_abyss(
+            &clients,
+            cfg,
+            &mp,
+            &mp4_prep.file_path,
+            &mp4_prep.file_name,
+            mp4_prep.file_size,
+            mp4_prep.gdrive_url.as_deref(),
+            &mut warnings,
+        )
+        .await;
+
+        if let Some(url) = s3_url {
+            mp4_has_server_3 = true;
+            record_streaming_server_hit(
+                hist_path,
+                &mp4_prep.file_name,
+                mp4_prep.file_size,
+                "Server 3",
+                &mp4_prep.parsed.dub,
+                &mp4_prep.parsed.sub,
+                "abyss".to_string(),
+                url,
+                &mut servers,
+            )
+            .await;
+        }
+
+        let mp4_group = build_episode_download_group(
+            &clients,
+            cfg,
+            hist_path,
+            ouo_key.as_deref(),
+            &mp4_prep,
+            DriveCopyLinkOptions {
+                include_filepress: true,
+                pre_filepress_url: None,
+            },
+            job.allow_interactive_fallback,
+            &mut skipped_prompts,
+            &mut raw_pending_copies,
+            &mut cookie_updated,
+            &mut warnings,
+        )
+        .await;
+        downloads.push(mp4_group);
+        mp4_download_group_idx = Some(downloads.len() - 1);
     }
 
     // Pre-save re-check for MP4 Mirrored.to GoogleDrive if it was still Pending after MP4 polling
@@ -1847,7 +1845,7 @@ async fn upload_single_batch_file(
     Ok((prep.parsed.clean_title, entry, pending_for_file, cookie_updated))
 }
 
-/// Executes one paired batch package (`MP4` -> `MKV` + any extra files) and returns a per-package
+/// Executes one paired batch package (`MKV` -> `MP4` + any extra files) and returns a per-package
 /// `EpisodeManifest` right away so the caller can save JSON before moving to the next batch range.
 pub async fn run_batch_group_workflow(
     cfg: &AppConfig,
@@ -1878,11 +1876,11 @@ pub async fn run_batch_group_workflow_interactive(
     let mut skipped_prompts: HashSet<DriveCopyProvider> = HashSet::new();
 
     let mut ordered: Vec<(&str, PathBuf)> = Vec::new();
-    if let Some(mp4_path) = job.mp4_path {
-        ordered.push(("[GDrive MP4]", mp4_path));
-    }
     if let Some(mkv_path) = job.mkv_path {
         ordered.push(("[GDrive MKV]", mkv_path));
+    }
+    if let Some(mp4_path) = job.mp4_path {
+        ordered.push(("[GDrive MP4]", mp4_path));
     }
     for extra in job.extra_files {
         ordered.push(("[GDrive Batch]", extra));
