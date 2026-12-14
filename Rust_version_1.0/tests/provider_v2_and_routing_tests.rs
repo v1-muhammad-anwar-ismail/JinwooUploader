@@ -94,6 +94,7 @@ fn http_json(status_line: &str, json: &str) -> Vec<u8> {
 #[test]
 fn test_default_upload_speed_watchdog_settings_are_150kbps_over_60s() {
     let settings = UploadSettings::default();
+    assert!(settings.force_ipv4, "default force_ipv4 should prioritize IPv4");
     assert_eq!(settings.min_upload_speed_kbps, 150);
     assert_eq!(settings.low_speed_window_secs, 60);
 }
