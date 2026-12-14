@@ -174,13 +174,20 @@ pub fn derive_mux_site_base(api_base: &str) -> String {
 }
 
 pub fn derive_mux_keys(cfg: &AppConfig) -> Vec<String> {
-    let mut keys = Vec::new();
-    for key_name in ["MirrorUploadX", "MirrorUploadXBackup"] {
+    derive_mux_keys_labeled(cfg)
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect()
+}
+
+pub fn derive_mux_keys_labeled(cfg: &AppConfig) -> Vec<(String, bool)> {
+    let mut keys: Vec<(String, bool)> = Vec::new();
+    for (key_name, is_backup) in [("MirrorUploadX", false), ("MirrorUploadXBackup", true)] {
         if let Some(raw) = cfg.get_key(key_name) {
             for part in raw.split(',') {
                 let t = part.trim();
-                if !t.is_empty() && !keys.iter().any(|k: &String| k == t) {
-                    keys.push(t.to_string());
+                if !t.is_empty() && !keys.iter().any(|(k, _)| k == t) {
+                    keys.push((t.to_string(), is_backup));
                 }
             }
         }
@@ -262,6 +269,17 @@ pub fn provider_slugs_for_role(role: MuxRole, file_size: u64) -> Vec<&'static st
 
     if file_size <= MUX_MIRRORED_MAX_BYTES {
         slugs.push("mirroredto");
+    }
+    slugs
+}
+
+/// Returns provider slugs tailored per MirrorUploadX account:
+/// - Primary (`is_backup = false`): keeps full host list including `dropcube`, `filester`, `megaup`.
+/// - Backup (`is_backup = true`): omits `dropcube`, `filester`, and `megaup` since those are not configured/connected on backup.
+pub fn provider_slugs_for_account(role: MuxRole, file_size: u64, is_backup: bool) -> Vec<&'static str> {
+    let mut slugs = provider_slugs_for_role(role, file_size);
+    if is_backup {
+        slugs.retain(|s| !matches!(*s, "dropcube" | "filester" | "megaup"));
     }
     slugs
 }
@@ -352,7 +370,7 @@ pub async fn upload_and_mirror(
     role: MuxRole,
     pb: Option<&ProgressBar>,
 ) -> anyhow::Result<MuxUploadResult> {
-    let keys = derive_mux_keys(cfg);
+    let keys = derive_mux_keys_labeled(cfg);
     if keys.is_empty() {
         return Err(anyhow::Error::new(MuxFailoverError {
             code: "NO_API_KEY".to_string(),
@@ -374,11 +392,11 @@ pub async fn upload_and_mirror(
     }
 
     let api_base = derive_mux_api_base(cfg);
-    let slugs = provider_slugs_for_role(role, file_size);
     let total_keys = keys.len();
     let mut last_err: Option<anyhow::Error> = None;
 
-    for (idx, api_key) in keys.into_iter().enumerate() {
+    for (idx, (api_key, is_backup)) in keys.into_iter().enumerate() {
+        let slugs = provider_slugs_for_account(role, file_size, is_backup);
         if let Some(bar) = pb {
             bar.set_position(0);
         }

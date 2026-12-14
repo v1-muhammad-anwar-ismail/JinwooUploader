@@ -32,7 +32,7 @@
     "max_retries_per_chunk": 8,
     "stall_timeout_secs": 120,
     "tcp_keepalive_secs": 30,
-    "force_ipv4": true,
+    "force_ipv4": false,
     "gdrive_folder_name": "Anime",
     "mirrored_poll_timeout_secs": 300,
     "mirrored_poll_interval_secs": 15,

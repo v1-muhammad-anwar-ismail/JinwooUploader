@@ -144,7 +144,7 @@ fn default_keepalive() -> u64 {
     30
 }
 fn default_force_ipv4() -> bool {
-    true
+    false
 }
 fn default_gdrive_folder() -> String {
     "Anime".to_string()

@@ -76,7 +76,7 @@ impl HttpClients {
             stateless_builder = stateless_builder.no_proxy();
         }
 
-        if settings.force_ipv4 {
+        if settings.force_ipv4 && has_usable_ipv4_route() {
             let v4_any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
             control_builder = control_builder.local_address(v4_any);
             upload_builder = upload_builder.local_address(v4_any);
@@ -89,6 +89,19 @@ impl HttpClients {
             stateless: stateless_builder.build()?,
         })
     }
+}
+
+fn has_usable_ipv4_route() -> bool {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|sock| {
+            sock.connect("1.1.1.1:80")?;
+            let addr = sock.local_addr()?;
+            Ok(match addr.ip() {
+                IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_unspecified(),
+                IpAddr::V6(_) => false,
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// Sends an upload request while watching the `ProgressBar` byte counter for stalls.

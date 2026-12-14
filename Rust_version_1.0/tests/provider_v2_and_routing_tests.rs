@@ -15,8 +15,8 @@ use jinwoo_uploader::providers::gdplayer::remote_from_gdrive_with_base as gdplay
 use jinwoo_uploader::providers::gdshare::remote_from_gdrive_with_base;
 use jinwoo_uploader::providers::mirrored::{MirrorHostEntry, MirrorHostStatus};
 use jinwoo_uploader::providers::mirroruploadx::{
-    MuxRole, format_video_embed_url, is_mux_failover_error, provider_slugs_for_role,
-    upload_and_mirror_with_base,
+    MuxRole, format_video_embed_url, is_mux_failover_error, provider_slugs_for_account,
+    provider_slugs_for_role, upload_and_mirror, upload_and_mirror_with_base,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1052,6 +1052,19 @@ async fn test_mirroruploadx_resumable_polling_rescue_6_server_episode_and_failov
     assert!(slugs_mp4_small.contains(&"vidara"));
     assert!(slugs_mp4_small.contains(&"streamorigin"));
     assert!(slugs_mp4_small.contains(&"google-drive"));
+    // Primary keeps dropcube, filester, megaup
+    assert!(slugs_mp4_small.contains(&"dropcube"));
+    assert!(slugs_mp4_small.contains(&"filester"));
+    assert!(slugs_mp4_small.contains(&"megaup"));
+
+    // Backup omits dropcube, filester, megaup while preserving active hosts
+    let slugs_mp4_backup = provider_slugs_for_account(MuxRole::Mp4, 400 * 1024 * 1024, true);
+    assert!(slugs_mp4_backup.contains(&"byse-sx"));
+    assert!(slugs_mp4_backup.contains(&"vidara"));
+    assert!(slugs_mp4_backup.contains(&"mirroredto"));
+    assert!(!slugs_mp4_backup.contains(&"dropcube"));
+    assert!(!slugs_mp4_backup.contains(&"filester"));
+    assert!(!slugs_mp4_backup.contains(&"megaup"));
 
     let slugs_mp4_large = provider_slugs_for_role(MuxRole::Mp4, 2 * 1024 * 1024 * 1024);
     assert!(!slugs_mp4_large.contains(&"mirroredto"));
@@ -1080,10 +1093,12 @@ async fn test_mirroruploadx_resumable_polling_rescue_6_server_episode_and_failov
     let mux_sess_seq = Arc::new(AtomicUsize::new(0));
     let mux_poll_mp4 = Arc::new(AtomicUsize::new(0));
     let mux_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let backup_slugs_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let failover_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sess_seq_srv = Arc::clone(&mux_sess_seq);
     let poll_mp4_srv = Arc::clone(&mux_poll_mp4);
     let mux_ev_srv = Arc::clone(&mux_events);
+    let backup_slugs_srv = Arc::clone(&backup_slugs_seen);
     let failover_srv = Arc::clone(&failover_mode);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1099,19 +1114,30 @@ async fn test_mirroruploadx_resumable_polling_rescue_6_server_episode_and_failov
             let seq_s = Arc::clone(&sess_seq_srv);
             let p_mp4 = Arc::clone(&poll_mp4_srv);
             let m_ev = Arc::clone(&mux_ev_srv);
+            let b_slugs = Arc::clone(&backup_slugs_srv);
             let fo = Arc::clone(&failover_srv);
             let b = base_srv.clone();
             tokio::spawn(async move {
                 let (first_line, headers, body) = read_http_request(&mut stream).await;
+                let hdr_low = headers.to_ascii_lowercase();
                 let body_str = String::from_utf8_lossy(&body);
                 let resp = if first_line.starts_with("POST /api/v1/upload-sessions") && !first_line.contains("/complete") && !first_line.contains("/chunks") {
-                    if fo.load(Ordering::SeqCst) {
+                    if fo.load(Ordering::SeqCst) && !hdr_low.contains("x-api-key: mux_backup_test") {
                         http_json(
                             "409 Conflict",
                             r#"{"success":false,"error":{"code":"QUOTA_EXCEEDED","message":"Daily 100/100 exhausted","retryable":false}}"#,
                         )
                     } else {
                         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        if hdr_low.contains("x-api-key: mux_backup_test") {
+                            let list: Vec<String> = v["distribution"]["providerSlugs"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect();
+                            *b_slugs.lock().unwrap() = list;
+                        }
                         let fname = v["filename"].as_str().unwrap_or("");
                         let size_bytes = v["sizeBytes"].as_u64().unwrap_or(0);
                         let _n = seq_s.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1385,8 +1411,32 @@ async fn test_mirroruploadx_resumable_polling_rescue_6_server_episode_and_failov
         Some("https://drive.google.com/file/d/1MuxBatchDriveId/view")
     );
 
-    // C. Quota Exhausted (409 QUOTA_EXCEEDED) triggers automatic Mirrored.to Legacy 3-Server Failover Mode
+    // C. Quota Exhausted on primary rotates to MirrorUploadXBackup (without dropcube/filester/megaup),
+    //    and if backup is absent/exhausted triggers automatic Mirrored.to Legacy 3-Server Failover Mode
     failover_mode.store(true, Ordering::SeqCst);
+    cfg.set_key("MirrorUploadXBackup", "mux_backup_test");
+    let mp4_size = mp4_path.metadata().unwrap().len();
+    let backup_ok = upload_and_mirror(
+        &clients,
+        &cfg,
+        &mp4_path,
+        "backup_probe.mp4",
+        mp4_size,
+        MuxRole::Mp4,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(backup_ok.share_url, "https://mirroruploadx.com/f/MUXMP4");
+    {
+        let seen = backup_slugs_seen.lock().unwrap();
+        assert!(seen.contains(&"byse-sx".to_string()));
+        assert!(!seen.contains(&"dropcube".to_string()));
+        assert!(!seen.contains(&"filester".to_string()));
+        assert!(!seen.contains(&"megaup".to_string()));
+    }
+    cfg.api_keys.remove("MirrorUploadXBackup");
+
     let fo_err_probe = upload_and_mirror_with_base(
         &clients,
         &base,

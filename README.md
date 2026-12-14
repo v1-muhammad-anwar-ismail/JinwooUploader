@@ -1,4 +1,4 @@
-# JinwooUploader (Rust Edition v2.0.1)
+# JinwooUploader (Rust Edition v2.0.2)
 
 CLI uploader lintas platform (**Windows & Linux**) untuk workflow **Episode (`.mkv` -> `.mp4`)** dan **Batch (`.rar`/`.zip`/arsip, `MKV` -> `MP4`)** secara otomatis dengan sistem failover multi-host dan output manifest `.json` siap pakai untuk **JinwooStream**.
 
