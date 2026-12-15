@@ -871,6 +871,7 @@ struct PreparedMediaSource {
     mirror_hosts: HashMap<String, mirrored::MirrorHostEntry>,
     byse_skipped: bool,
     used_mirror_upload_x: bool,
+    mux_job_ctx: Option<(String, String, String)>,
     gdrive_was_pending: bool,
     gdrive_url: Option<String>,
 }
@@ -879,6 +880,8 @@ async fn rescue_vidara_from_mirrored(
     clients: &HttpClients,
     cfg: &AppConfig,
     mirrored_to_url: &str,
+    want_vidara: bool,
+    need_streams: bool,
     mirror_hosts: &mut HashMap<String, mirrored::MirrorHostEntry>,
     warnings: &mut Vec<String>,
 ) {
@@ -886,21 +889,39 @@ async fn rescue_vidara_from_mirrored(
         .get("googledrive")
         .map(|e| e.status != mirrored::MirrorHostStatus::Success)
         .unwrap_or(true);
+    if !want_vidara && !need_gdrive {
+        return;
+    }
+    let quick_only = !need_streams && !need_gdrive;
+    let timeout_secs = if quick_only { 12 } else { 60 };
+    let interval_secs = if quick_only { 4 } else { 6 };
+    let target_label = match (want_vidara, need_gdrive) {
+        (true, true) => "Vidara & Google Drive",
+        (true, false) => "Vidara",
+        (false, true) => "Google Drive",
+        (false, false) => return,
+    };
     println!(
-        "  {} Vidara belum dikonfirmasi MirrorUploadX — mengekstrak {} dari {}...",
+        "  {} Mengecek cepat {} via {} (maks {}s)...",
         style("[MUX->Mirrored]").cyan().bold(),
-        style("Vidara").cyan(),
-        style(mirrored_to_url).green()
+        style(target_label).cyan(),
+        style(mirrored_to_url).green(),
+        timeout_secs
     );
     let plan = mirrored::MirrorPollPlan {
-        server_priority: &["vidara"],
-        expected_hosts: if need_gdrive { &["vidara", "googledrive"] } else { &["vidara"] },
+        server_priority: if want_vidara { &["vidara"] } else { &[] },
+        expected_hosts: match (want_vidara, need_gdrive) {
+            (true, true) => &["vidara", "googledrive"],
+            (true, false) => &["vidara"],
+            (false, true) => &["googledrive"],
+            (false, false) => &[],
+        },
         download_host: need_gdrive.then_some("googledrive"),
     };
     let opts = mirrored::MirrorPollOptions {
         mkv_byse_fallback_after: None,
-        max_timeout_override: Some(Duration::from_secs(120)),
-        poll_interval_override: Some(Duration::from_secs(10)),
+        max_timeout_override: Some(Duration::from_secs(timeout_secs)),
+        poll_interval_override: Some(Duration::from_secs(interval_secs)),
     };
     let origin_base = mirrored::derive_mirrored_base(cfg);
     match mirrored::poll_and_extract_mirror_links_with_options(
@@ -962,6 +983,7 @@ async fn prepare_media_source(
     let mut mirror_hosts: HashMap<String, mirrored::MirrorHostEntry> = HashMap::new();
     let mut byse_skipped = file_size > mirrored::MIRRORED_BYSE_MAX_BYTES;
     let mut used_mirror_upload_x = false;
+    let mut mux_job_ctx: Option<(String, String, String)> = None;
     let mut gdrive_was_pending = false;
 
     // 1. Primary path: MirrorUploadX (up to 5 GiB)
@@ -987,6 +1009,7 @@ async fn prepare_media_source(
                 byse_skipped = false; // MirrorUploadX Byse accepts files > 500 MB
                 mirror_url = Some(res.share_url.clone());
                 mirror_hosts = res.hosts;
+                mux_job_ctx = Some((res.api_base, res.api_key, res.upload_job_id));
                 let _ = save_record(
                     hist_path,
                     &file_name,
@@ -1005,20 +1028,29 @@ async fn prepare_media_source(
                     style(&res.share_url).green()
                 );
 
-                // If MUX failed/skipped Vidara for video streams while mirroredto inside MUX succeeded (<= 1 GiB),
-                // extract Vidara (and GoogleDrive if still needed) from that Mirrored.to URL.
+                // If Vidara (or GoogleDrive) was missing in MUX and `mirroredto` already finished inside MUX,
+                // run a quick rescue check (<=12s if 3 MKV / 2 MP4 streams + GDrive already succeeded, else <=60s).
+                let need_gdrive = mirror_hosts
+                    .get("googledrive")
+                    .map(|e| e.status != mirrored::MirrorHostStatus::Success)
+                    .unwrap_or(true);
+                let needed_streams = mirroruploadx::mux_needed_streams(mux_role);
+                let need_streams = needed_streams > 0
+                    && mirroruploadx::count_mux_stream_successes(&mirror_hosts) < needed_streams;
                 let vidara_missing = mirror_hosts
                     .get("vidara")
                     .map(|e| e.status != mirrored::MirrorHostStatus::Success)
                     .unwrap_or(true);
                 if matches!(mux_role, mirroruploadx::MuxRole::Mp4 | mirroruploadx::MuxRole::Mkv)
-                    && vidara_missing
+                    && (vidara_missing || need_gdrive)
                     && let Some(ref m_to_url) = res.mirrored_to_url
                 {
                     rescue_vidara_from_mirrored(
                         clients,
                         cfg,
                         m_to_url,
+                        vidara_missing,
+                        need_streams,
                         &mut mirror_hosts,
                         warnings,
                     )
@@ -1167,9 +1199,39 @@ async fn prepare_media_source(
         mirror_hosts,
         byse_skipped,
         used_mirror_upload_x,
+        mux_job_ctx,
         gdrive_was_pending,
         gdrive_url,
     })
+}
+
+async fn maybe_refresh_mux_hosts_before_slot(
+    clients: &HttpClients,
+    prep: &mut PreparedMediaSource,
+    chain: &[&str],
+    used_providers: &HashSet<String>,
+) {
+    let has_cached = chain.iter().any(|&h| {
+        !used_providers.contains(h)
+            && !(prep.byse_skipped && h == "byse")
+            && prep
+                .mirror_hosts
+                .get(h)
+                .map(|e| e.status == mirrored::MirrorHostStatus::Success && e.direct_or_fetch_url.is_some())
+                .unwrap_or(false)
+    });
+    if !has_cached
+        && let Some((ref api_base, ref api_key, ref job_id)) = prep.mux_job_ctx
+    {
+        let _ = mirroruploadx::refresh_mux_hosts_into(
+            clients,
+            api_base,
+            api_key,
+            job_id,
+            &mut prep.mirror_hosts,
+        )
+        .await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1296,7 +1358,7 @@ pub async fn run_episode_workflow_interactive_with_clients(
     // - Mode Fallback Mirrored.to (Server 1-3 total): Server 2 (Vidara->Byse->Voe->GDPlayer)
     // =========================================================
     if let Some(mkv_path) = &job.mkv_path {
-        let mkv_prep = prepare_media_source(
+        let mut mkv_prep = prepare_media_source(
             &clients,
             cfg,
             &mp,
@@ -1325,6 +1387,7 @@ pub async fn run_episode_workflow_interactive_with_clients(
                 ("Server 5", SERVER_5_MUX_CHAIN),
                 ("Server 6", SERVER_6_MUX_CHAIN),
             ] {
+                maybe_refresh_mux_hosts_before_slot(&clients, &mut mkv_prep, chain, &mkv_used).await;
                 let outcome = resolve_server_with_chain(
                     srv_label,
                     chain,
@@ -1419,7 +1482,7 @@ pub async fn run_episode_workflow_interactive_with_clients(
     // - Mode Fallback Mirrored.to (Server 1-3 total): Server 1 (Byse->Vidara->Voe->GDPlayer), Server 3 (Hydrax)
     // =========================================================
     if let Some(mp4_path) = &job.mp4_path {
-        let mp4_prep = prepare_media_source(
+        let mut mp4_prep = prepare_media_source(
             &clients,
             cfg,
             &mp,
@@ -1452,6 +1515,7 @@ pub async fn run_episode_workflow_interactive_with_clients(
         } else {
             LEGACY_S1_CHAIN
         };
+        maybe_refresh_mux_hosts_before_slot(&clients, &mut mp4_prep, s1_chain, &mp4_used).await;
         let s1_out = resolve_server_with_chain(
             "Server 1",
             s1_chain,
@@ -1487,6 +1551,7 @@ pub async fn run_episode_workflow_interactive_with_clients(
         }
 
         if mp4_is_mux {
+            maybe_refresh_mux_hosts_before_slot(&clients, &mut mp4_prep, SERVER_2_MUX_CHAIN, &mp4_used).await;
             let s2_out = resolve_server_with_chain(
                 "Server 2",
                 SERVER_2_MUX_CHAIN,

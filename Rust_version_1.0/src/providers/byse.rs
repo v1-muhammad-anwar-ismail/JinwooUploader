@@ -1,5 +1,5 @@
 use crate::config::{AppConfig, EmbedDomains, UploadSettings};
-use crate::core::http::{HttpClients, is_provider_switch_abort, send_with_upload_watchdog};
+use crate::core::http::{HttpClients, send_with_upload_watchdog, should_skip_full_reupload};
 use crate::core::multipart::build_streaming_multipart_body;
 use indicatif::ProgressBar;
 use serde::Deserialize;
@@ -140,7 +140,7 @@ pub async fn upload_byse_with_base(
         {
             Ok(url) => return Ok(url),
             Err(e) => {
-                let switch_now = is_provider_switch_abort(&e);
+                let switch_now = should_skip_full_reupload(&e, pb, file_size);
                 last_err = Some(e);
                 if switch_now {
                     break;

@@ -47,6 +47,8 @@ pub struct MuxUploadResult {
     pub job_status: String,
     pub hosts: HashMap<String, MirrorHostEntry>,
     pub mirrored_to_url: Option<String>,
+    pub api_base: String,
+    pub api_key: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,6 +149,8 @@ struct MirrorTaskItem {
     provider: String,
     #[serde(default)]
     status: String,
+    #[serde(default)]
+    attempts: u32,
     #[serde(default)]
     mirror_url: Option<String>,
     #[serde(default)]
@@ -805,7 +809,115 @@ pub async fn upload_and_mirror_with_base(
         job_status,
         hosts,
         mirrored_to_url,
+        api_base: base_trimmed.to_string(),
+        api_key: api_key.to_string(),
     })
+}
+
+pub const MUX_STREAM_HOSTS: &[&str] = &[
+    "vidara",
+    "streamorigin",
+    "byse",
+    "uqload",
+    "earnvids",
+    "voe",
+];
+
+pub fn mux_needed_streams(role: MuxRole) -> usize {
+    match role {
+        MuxRole::Mkv => 3,
+        MuxRole::Mp4 => 2,
+        MuxRole::Batch => 0,
+    }
+}
+
+pub fn count_mux_stream_successes(hosts: &HashMap<String, MirrorHostEntry>) -> usize {
+    MUX_STREAM_HOSTS
+        .iter()
+        .filter(|&&k| {
+            hosts
+                .get(k)
+                .map(|e| e.status == MirrorHostStatus::Success && e.direct_or_fetch_url.is_some())
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+/// Maps raw MirrorUploadX per-host task status strings into `MirrorHostStatus`.
+/// Terminal unavailable/rejected states (e.g. `provider_unavailable`, `rate_limited`,
+/// `credentials_required`, `skipped`) are treated as `Failed` so polling never stalls on them.
+pub fn map_mux_task_status(raw_status: &str) -> MirrorHostStatus {
+    match raw_status.trim().to_ascii_lowercase().as_str() {
+        "succeeded" | "completed" | "success" => MirrorHostStatus::Success,
+        "retrying" => MirrorHostStatus::Retrying,
+        "queued" | "pending" | "processing" | "running" | "distributing" | "uploading"
+        | "in_progress" => MirrorHostStatus::Pending,
+        _ => MirrorHostStatus::Failed,
+    }
+}
+
+/// Performs a single non-blocking GET check against `/api/v1/mirror-tasks/{job_id}` and merges any
+/// newly completed host URLs into `hosts`. Returns `true` if at least one new `Success` URL arrived.
+pub async fn refresh_mux_hosts_into(
+    clients: &HttpClients,
+    api_base: &str,
+    api_key: &str,
+    job_id: &str,
+    hosts: &mut HashMap<String, MirrorHostEntry>,
+) -> bool {
+    let url = format!("{}/api/v1/mirror-tasks/{}", api_base.trim_end_matches('/'), job_id);
+    let Ok(resp) = clients
+        .control
+        .get(&url)
+        .header("x-api-key", api_key)
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(text) = resp.text().await else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<MuxEnvelope<MirrorTasksJobData>>(&text) else {
+        return false;
+    };
+    let Some(job) = parsed.data.filter(|_| parsed.success) else {
+        return false;
+    };
+
+    let mut newly_succeeded = false;
+    for t in &job.tasks {
+        let canon = normalize_mux_slug(&t.provider_slug);
+        let mstatus = map_mux_task_status(&t.status);
+        let url_clean = t
+            .mirror_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
+        let was_ok = hosts
+            .get(&canon)
+            .map(|cur| cur.status == MirrorHostStatus::Success && cur.direct_or_fetch_url.is_some())
+            .unwrap_or(false);
+        if !was_ok && mstatus == MirrorHostStatus::Success && url_clean.is_some() {
+            newly_succeeded = true;
+        }
+        if !was_ok || mstatus == MirrorHostStatus::Success {
+            hosts.insert(
+                canon.clone(),
+                MirrorHostEntry {
+                    host_name: canon,
+                    status: mstatus,
+                    direct_or_fetch_url: url_clean,
+                },
+            );
+        }
+    }
+    newly_succeeded
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -828,15 +940,26 @@ async fn poll_mirror_tasks(
 )> {
     let poll_url = format!("{}/api/v1/mirror-tasks/{}", api_base, job_id);
     let interval = Duration::from_secs(settings.mux_poll_interval_secs.max(2));
-    let timeout = Duration::from_secs(settings.mux_poll_timeout_secs.max(45));
+    let base_timeout = Duration::from_secs(settings.mux_poll_timeout_secs.max(45));
+    let extended_timeout = Duration::from_secs(
+        settings
+            .mux_poll_timeout_secs
+            .saturating_mul(2)
+            .max(360),
+    );
     let start = Instant::now();
     let mut consecutive_outages = 0u32;
+    let mut extended_notice_printed = false;
 
     let mut latest_hosts: HashMap<String, MirrorHostEntry> = HashMap::new();
     let mut latest_share = fallback_share_url.to_string();
     let mut latest_status = "distributing".to_string();
     let mut latest_mirrored_url: Option<String> = None;
     let mut reported_states: HashMap<String, String> = HashMap::new();
+    let mut saw_worker_activity = false;
+    let mut last_ok_count = 0usize;
+    let mut last_fail_count = 0usize;
+    let mut last_pending_names: Vec<String> = Vec::new();
 
     let spinner = if show_live_progress {
         let sp = ProgressBar::new_spinner();
@@ -922,25 +1045,24 @@ async fn poll_mirror_tasks(
 
                     for t in &job.tasks {
                         let canon = normalize_mux_slug(&t.provider_slug);
-                        let raw_state = t.status.trim().to_ascii_lowercase();
-                        let mstatus = match raw_state.as_str() {
-                            "succeeded" => {
-                                ok_count += 1;
+                        let mstatus = map_mux_task_status(&t.status);
+                        match mstatus {
+                            MirrorHostStatus::Success => ok_count += 1,
+                            MirrorHostStatus::Failed => fail_count += 1,
+                            MirrorHostStatus::Retrying | MirrorHostStatus::Pending => {
+                                pending_names.push(canon.clone());
+                            }
+                        }
+                        if t.attempts > 0
+                            || matches!(
+                                mstatus,
                                 MirrorHostStatus::Success
-                            }
-                            "failed" | "credentials_required" | "skipped" => {
-                                fail_count += 1;
-                                MirrorHostStatus::Failed
-                            }
-                            "retrying" => {
-                                pending_names.push(canon.clone());
-                                MirrorHostStatus::Retrying
-                            }
-                            _ => {
-                                pending_names.push(canon.clone());
-                                MirrorHostStatus::Pending
-                            }
-                        };
+                                    | MirrorHostStatus::Failed
+                                    | MirrorHostStatus::Retrying
+                            )
+                        {
+                            saw_worker_activity = true;
+                        }
 
                         if let Some(ref sp) = spinner {
                             let state_key = match mstatus {
@@ -1021,6 +1143,9 @@ async fn poll_mirror_tasks(
                         );
                     }
                     latest_hosts = new_hosts;
+                    last_ok_count = ok_count;
+                    last_fail_count = fail_count;
+                    last_pending_names = pending_names.clone();
 
                     let elapsed = start.elapsed();
                     if let Some(ref sp) = spinner {
@@ -1116,16 +1241,62 @@ async fn poll_mirror_tasks(
             }
         }
 
-        if start.elapsed() >= timeout {
-            if let Some(sp) = spinner {
-                sp.finish_and_clear();
+        let elapsed = start.elapsed();
+        if elapsed >= base_timeout {
+            let need_gdrive = requested_slugs.contains(&"google-drive")
+                && !is_settled(&latest_hosts, "googledrive");
+            let needed_streams = mux_needed_streams(role);
+            let need_streams = needed_streams > 0
+                && count_mux_stream_successes(&latest_hosts) < needed_streams;
+            let can_extend = base_timeout >= Duration::from_secs(60)
+                && saw_worker_activity
+                && (need_gdrive || need_streams)
+                && elapsed < extended_timeout;
+
+            if can_extend {
+                if !extended_notice_printed {
+                    extended_notice_printed = true;
+                    if let Some(ref sp) = spinner {
+                        sp.println(format!(
+                            "    {} MirrorUploadX masih mendistribusikan ({} sukses, {} proses) — memperpanjang tunggu maks {}s agar tidak fallback ke Google Drive...",
+                            style("⏳ [MUX]").cyan().bold(),
+                            last_ok_count,
+                            last_pending_names.len(),
+                            extended_timeout.as_secs()
+                        ));
+                    }
+                }
+            } else {
+                if let Some(ref sp) = spinner {
+                    if !saw_worker_activity && last_ok_count == 0 && last_fail_count == 0 && !last_pending_names.is_empty() {
+                        sp.println(format!(
+                            "    {} Antrian MirrorUploadX masih belum diproses worker setelah {}s ({} queued) — lanjut fallback agar antrean tidak macet.",
+                            style("ℹ [MUX]").yellow().bold(),
+                            elapsed.as_secs(),
+                            last_pending_names.len()
+                        ));
+                    } else if !last_pending_names.is_empty() {
+                        sp.println(format!(
+                            "    {} Ringkasan MirrorUploadX ({}s): {} sukses, {} gagal, {} masih antri ({})",
+                            style("ℹ [MUX]").cyan(),
+                            elapsed.as_secs(),
+                            last_ok_count,
+                            last_fail_count,
+                            last_pending_names.len(),
+                            last_pending_names.join(", ")
+                        ));
+                    }
+                }
+                if let Some(sp) = spinner {
+                    sp.finish_and_clear();
+                }
+                return Ok((
+                    latest_hosts,
+                    latest_share,
+                    latest_status,
+                    latest_mirrored_url,
+                ));
             }
-            return Ok((
-                latest_hosts,
-                latest_share,
-                latest_status,
-                latest_mirrored_url,
-            ));
         }
 
         tokio::time::sleep(interval).await;
@@ -1152,29 +1323,40 @@ fn is_mux_poll_satisfied(
         return false;
     }
 
-    // 2. For Episode MP4/MKV: wait for top-3 streaming hosts (`byse`, `vidara`, `streamorigin`),
-    //    and wait for fallback streams (`uqload`, `earnvids`, `voe`) if fewer than the needed servers succeeded.
+    // 2. For Episode MP4/MKV: require enough streaming hosts (`3` MKV / `2` MP4).
+    //    If `vidara` fails (`provider_unavailable` / `failed`) or stalls > 40s while enough fallback
+    //    streams already succeeded, finish immediately instead of blocking 180s-200s+ on Vidara / Mirrored.to.
     if matches!(role, MuxRole::Mp4 | MuxRole::Mkv) {
-        for slug in ["byse-sx", "vidara", "streamorigin"] {
-            if want(slug) && !is_settled(hosts, &normalize_mux_slug(slug)) {
-                return false;
-            }
-        }
-
-        // If Vidara failed in MUX and mirroredto was requested (<= 1 GiB), wait for mirroredto to rescue Vidara
-        let vidara_ok = hosts.get("vidara").map(|e| &e.status) == Some(&MirrorHostStatus::Success);
-        if want("mirroredto") && !vidara_ok && !is_settled(hosts, "mirroredto") {
-            return false;
-        }
-
-        let needed_streams = if role == MuxRole::Mkv { 3 } else { 2 };
-        let stream_ok_count = ["byse", "vidara", "streamorigin", "uqload", "earnvids", "voe"]
+        let needed_streams = mux_needed_streams(role);
+        let stream_ok_count = MUX_STREAM_HOSTS
             .iter()
             .filter(|&&k| hosts.get(k).map(|e| &e.status) == Some(&MirrorHostStatus::Success))
             .count();
 
         if stream_ok_count < needed_streams {
-            for slug in ["uqload", "earnvids", "voe-sx"] {
+            for slug in [
+                "byse-sx",
+                "vidara",
+                "streamorigin",
+                "uqload",
+                "earnvids",
+                "voe-sx",
+            ] {
+                if want(slug) && !is_settled(hosts, &normalize_mux_slug(slug)) {
+                    return false;
+                }
+            }
+
+            let vidara_ok = hosts.get("vidara").map(|e| &e.status) == Some(&MirrorHostStatus::Success);
+            if want("mirroredto")
+                && !vidara_ok
+                && !is_settled(hosts, "mirroredto")
+                && elapsed < Duration::from_secs(60)
+            {
+                return false;
+            }
+        } else if elapsed < Duration::from_secs(40) {
+            for slug in ["byse-sx", "vidara", "streamorigin"] {
                 if want(slug) && !is_settled(hosts, &normalize_mux_slug(slug)) {
                     return false;
                 }
@@ -1480,5 +1662,58 @@ mod tests {
         assert!(!is_mux_poll_satisfied(&hosts, MuxRole::Mkv, &slugs, Duration::from_secs(10)));
         // After 25s: top-3 MKV streams + google-drive are already ready -> finish cleanly
         assert!(is_mux_poll_satisfied(&hosts, MuxRole::Mkv, &slugs, Duration::from_secs(26)));
+    }
+
+    #[test]
+    fn test_map_mux_task_status_treats_provider_unavailable_as_failed() {
+        assert_eq!(map_mux_task_status("succeeded"), MirrorHostStatus::Success);
+        assert_eq!(map_mux_task_status("retrying"), MirrorHostStatus::Retrying);
+        assert_eq!(map_mux_task_status("queued"), MirrorHostStatus::Pending);
+        assert_eq!(map_mux_task_status("processing"), MirrorHostStatus::Pending);
+        assert_eq!(map_mux_task_status("provider_unavailable"), MirrorHostStatus::Failed);
+        assert_eq!(map_mux_task_status("rate_limited"), MirrorHostStatus::Failed);
+        assert_eq!(map_mux_task_status("credentials_required"), MirrorHostStatus::Failed);
+    }
+
+    #[test]
+    fn test_mux_poll_satisfied_mkv_skips_mirrored_and_slow_vidara_once_3_streams_and_gdrive_ready() {
+        let slugs = provider_slugs_for_role(MuxRole::Mkv, 400 * 1024 * 1024);
+        // Case A: Vidara failed (e.g. provider_unavailable), but 3 streams + GDrive already succeeded
+        let hosts_vidara_failed = HashMap::from([
+            ("vidara".to_string(), mk_entry(MirrorHostStatus::Failed)),
+            ("streamorigin".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("byse".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("uqload".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("googledrive".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("mirroredto".to_string(), mk_entry(MirrorHostStatus::Pending)),
+        ]);
+        // Never wait on mirroredto when 3 streams + GDrive already succeeded
+        assert!(is_mux_poll_satisfied(
+            &hosts_vidara_failed,
+            MuxRole::Mkv,
+            &slugs,
+            Duration::from_secs(26)
+        ));
+
+        // Case B: Vidara hung/pending while 3 streams + GDrive already succeeded -> short 40s cap only
+        let hosts_vidara_hung = HashMap::from([
+            ("vidara".to_string(), mk_entry(MirrorHostStatus::Retrying)),
+            ("streamorigin".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("byse".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("uqload".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("googledrive".to_string(), mk_entry(MirrorHostStatus::Success)),
+        ]);
+        assert!(!is_mux_poll_satisfied(
+            &hosts_vidara_hung,
+            MuxRole::Mkv,
+            &slugs,
+            Duration::from_secs(30)
+        ));
+        assert!(is_mux_poll_satisfied(
+            &hosts_vidara_hung,
+            MuxRole::Mkv,
+            &slugs,
+            Duration::from_secs(41)
+        ));
     }
 }

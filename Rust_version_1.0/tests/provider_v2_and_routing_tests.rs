@@ -1470,3 +1470,158 @@ async fn test_mirroruploadx_resumable_polling_rescue_6_server_episode_and_failov
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn test_mkv_vidara_unavailable_and_single_post_no_reupload_after_payload() {
+    use indicatif::ProgressBar;
+    use jinwoo_uploader::providers::byse::upload_byse_with_base;
+
+    let guard = TempDirGuard::new("jinwoo_mux_vidara_fail_and_no_reupload");
+    let mkv_path = guard.0.join("JinwooStream_PSYCHOJO_11_1080p_DubJP_MultiSub.mkv");
+    std::fs::write(&mkv_path, vec![0x33u8; 64]).unwrap();
+    let big_file = guard.0.join("payload_1mib.mp4");
+    std::fs::write(&big_file, vec![0x7Au8; 1024 * 1024 + 4096]).unwrap();
+    let hist_path = guard.0.join("hist.json");
+
+    let gdrive_or_direct_hits = Arc::new(AtomicUsize::new(0));
+    let byse_direct_hits = Arc::new(AtomicUsize::new(0));
+    let g_hits = Arc::clone(&gdrive_or_direct_hits);
+    let b_hits = Arc::clone(&byse_direct_hits);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{}", addr);
+    let base_srv = base.clone();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let b = base_srv.clone();
+            let gh = Arc::clone(&g_hits);
+            let bh = Arc::clone(&b_hits);
+            tokio::spawn(async move {
+                let (first_line, _, _) = read_http_request(&mut stream).await;
+                let resp = if first_line.starts_with("POST /api/v1/upload-sessions") && !first_line.contains("/complete") {
+                    http_json(
+                        "200 OK",
+                        r#"{"success":true,"data":{"sessionId":"s_mkv_unavail","chunkSize":5242880,"uploadedBytes":0,"maxChunksAhead":0,"receivedAhead":[],"status":"open"}}"#,
+                    )
+                } else if first_line.starts_with("PATCH /api/v1/upload-sessions/s_mkv_unavail/chunks") {
+                    http_json(
+                        "200 OK",
+                        r#"{"success":true,"data":{"sessionId":"s_mkv_unavail","uploadedBytes":64,"fileId":"f_mkv_u","status":"completed","distribution":{"started":true,"uploadJobId":"j_mkv_u","shareSlug":"MKVU"}}}"#,
+                    )
+                } else if first_line.starts_with("GET /api/v1/mirror-tasks/j_mkv_u") {
+                    // Vidara failed with "provider_unavailable" + Mirrored.to ALSO failed Vidara,
+                    // while streamorigin, byse, uqload & google-drive all succeeded.
+                    http_json(
+                        "200 OK",
+                        &format!(
+                            r#"{{"success":true,"data":{{"uploadJobId":"j_mkv_u","status":"partially_completed","terminal":false,"shareUrl":"https://mirroruploadx.com/f/MKVU","tasks":[
+                                {{"providerSlug":"vidara","status":"provider_unavailable","errorCode":"PROVIDER_UNAVAILABLE"}},
+                                {{"providerSlug":"streamorigin","status":"succeeded","mirrorUrl":"https://embedorigin.cc/e/SO_OK"}},
+                                {{"providerSlug":"byse-sx","status":"succeeded","mirrorUrl":"https://byse.sx/d/BYSE_OK"}},
+                                {{"providerSlug":"uqload","status":"succeeded","mirrorUrl":"https://uqload.vc/UQ_OK.html"}},
+                                {{"providerSlug":"google-drive","status":"succeeded","mirrorUrl":"https://drive.google.com/file/d/1MuxMkvOkId/view"}},
+                                {{"providerSlug":"mirroredto","status":"succeeded","mirrorUrl":"{}/files/MIRFAIL/ep.mkv_links"}},
+                                {{"providerSlug":"freedl","status":"queued"}}
+                            ]}}}}"#,
+                            b
+                        ),
+                    )
+                } else if first_line.starts_with("GET /files/MIRFAIL/ep.mkv_links") {
+                    let html = format!(r#"<a id="download-link" href="{}/files/MIRFAIL/?h=1">dl</a>"#, b);
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", html.len(), html).into_bytes()
+                } else if first_line.starts_with("GET /files/MIRFAIL/?h=1") {
+                    let html = r#"<script>ajaxRequest.open("GET", "/mirstats.php?uid=MIRFAIL", true);</script>"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", html.len(), html).into_bytes()
+                } else if first_line.starts_with("GET /mirstats.php?uid=MIRFAIL") {
+                    let html = r#"<div id="done">1</div><table><tbody>
+                        <tr><td data-label="Host"><img alt="VidaraSo"/></td><td data-label="File Link"></td><td data-label="Upload Status"><span class="id_Failed">Failed</span></td></tr>
+                    </tbody></table>"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", html.len(), html).into_bytes()
+                } else if first_line.starts_with("POST /api/v1/file/add") {
+                    http_json("200 OK", r#"{"status":true,"data":{"_id":"fpU1","name":"mkv","size":"64"}}"#)
+                } else if first_line.starts_with("POST /ace") {
+                    http_json("200 OK", r#"{"error":0,"link":"https://acefile.co/f/u1/ok"}"#)
+                } else if first_line.starts_with("POST /api/file") {
+                    http_json("200 OK", r#"{"status":"ok","data":{"slug":"gdu1","url":"https://gdshare.org/file/gdu1"}}"#)
+                } else if first_line.starts_with("GET /upload/server?key=byse_reup") {
+                    http_json("200 OK", &format!(r#"{{"status":200,"result":"{}/byse_fail_after_100"}}"#, b))
+                } else if first_line.starts_with("POST /byse_fail_after_100") {
+                    bh.fetch_add(1, Ordering::SeqCst);
+                    http_json("500 Internal Server Error", r#"{"status":500,"error":"post-100-fail"}"#)
+                } else {
+                    gh.fetch_add(1, Ordering::SeqCst);
+                    http_json("500 Internal Server Error", r#"{"unexpected":true}"#)
+                };
+                let _ = stream.write_all(&resp).await;
+            });
+        }
+    });
+
+    let mut cfg = AppConfig::default();
+    cfg.loaded_config_path = Some(guard.0.join("nonexistent_test_cfg.json"));
+    cfg.upload_settings.force_ipv4 = false;
+    cfg.upload_settings.mux_poll_interval_secs = 1;
+    cfg.upload_settings.mux_poll_timeout_secs = 2;
+    cfg.upload_settings.mirrored_poll_interval_secs = 1;
+    cfg.set_key("MirrorUploadX", "mux_primary_test");
+    cfg.set_key("MirrorUploadXApiBase", &base);
+    cfg.set_key("Mirrored.to", "mir_key");
+    cfg.set_key("MirroredBaseUrl", &base);
+    cfg.set_key("FilePress", "fp_key");
+    cfg.set_key("FilePressBaseUrl", &base);
+    cfg.set_key("AcefileRemoteEndpoint", &format!("{}/ace", base));
+    cfg.set_key("GDShareBaseUrl", &base);
+    cfg.web_sessions.acefile_cookie = "ps_sess=ACE; ace_csrf=CSRF".to_string();
+
+    let clients = HttpClients::new_no_proxy(&cfg.upload_settings).unwrap();
+    let job = EpisodeJobInput {
+        mp4_path: None,
+        mkv_path: Some(mkv_path),
+        title_override: Some("VidaraUnavailableMkvTest".to_string()),
+        allow_interactive_fallback: false,
+    };
+    let res = run_episode_workflow_interactive_with_clients(&clients, &mut cfg, job, &hist_path)
+        .await
+        .unwrap();
+
+    // Zero fallback calls to GoogleDrive / direct uploads because MUX succeeded with 3 MKV streams + GDrive
+    assert_eq!(gdrive_or_direct_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(res.manifest.streaming_servers.len(), 3);
+    assert_eq!(res.manifest.streaming_servers[0].provider, "byse");
+    assert_eq!(res.manifest.streaming_servers[1].provider, "streamorigin");
+    assert_eq!(res.manifest.streaming_servers[2].provider, "uqload");
+
+    // Verify single-POST direct upload (>1 MiB) does NOT re-upload from 0% when server errors after 100% sent
+    let mut direct_settings = UploadSettings::default();
+    direct_settings.force_ipv4 = false;
+    direct_settings.max_retries_per_chunk = 5;
+    let pb = ProgressBar::hidden();
+    let big_size = big_file.metadata().unwrap().len();
+    pb.set_length(big_size);
+    let err = upload_byse_with_base(
+        &clients,
+        &base,
+        "byse_reup",
+        &EmbedDomains::default(),
+        &direct_settings,
+        &big_file,
+        "payload_1mib.mp4",
+        big_size,
+        Some(&pb),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("500"));
+    assert_eq!(
+        byse_direct_hits.load(Ordering::SeqCst),
+        1,
+        "Must NOT re-upload 100%-sent direct upload multiple times"
+    );
+
+    srv.abort();
+}

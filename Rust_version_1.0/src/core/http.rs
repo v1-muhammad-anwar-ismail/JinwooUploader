@@ -25,6 +25,26 @@ pub fn is_provider_switch_abort(err: &anyhow::Error) -> bool {
         || err.downcast_ref::<UploadStallError>().is_some()
 }
 
+/// Returns `true` when a failed non-resumable single-POST upload should NOT be restarted from byte 0
+/// (watchdog abort, or >= 25% / >= 16 MiB of a >= 1 MiB file has already been streamed on that attempt).
+pub fn should_skip_full_reupload(
+    err: &anyhow::Error,
+    pb: Option<&ProgressBar>,
+    file_size: u64,
+) -> bool {
+    if is_provider_switch_abort(err) {
+        return true;
+    }
+    if file_size >= 1024 * 1024 {
+        let sent = pb.map(|b| b.position()).unwrap_or(0);
+        let threshold = (file_size / 4).min(16 * 1024 * 1024);
+        if sent >= threshold {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Clone)]
 pub struct HttpClients {
     /// Used for quick API control calls (auth, token refresh, server discovery, ouo.io, finish_upload).
@@ -226,7 +246,7 @@ async fn send_with_upload_watchdog_target(
                             stall_secs: stall_timeout.as_secs(),
                             at_byte: current_pos,
                         }));
-                    } else if last_progress_at.elapsed() > stall_timeout.max(Duration::from_secs(300)) {
+                    } else if last_progress_at.elapsed() > stall_timeout.max(Duration::from_secs(180)) {
                         anyhow::bail!(
                             "Server response timed out after payload finished ({}s)",
                             last_progress_at.elapsed().as_secs()

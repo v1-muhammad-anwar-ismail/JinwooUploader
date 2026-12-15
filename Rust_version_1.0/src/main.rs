@@ -97,7 +97,7 @@ async fn run_cli() -> anyhow::Result<()> {
         );
         println!(
             "{}",
-            style("   JINWOO UPLOADER v2.0.2  •  RUST EDITION")
+            style("   JINWOO UPLOADER v2.0.3  •  RUST EDITION")
                 .cyan()
                 .bold()
         );
