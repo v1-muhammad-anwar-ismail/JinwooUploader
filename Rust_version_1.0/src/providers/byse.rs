@@ -28,7 +28,7 @@ struct ByseFile {
 
 #[derive(Debug, Deserialize)]
 struct ByseDomainResp {
-    #[serde(default)]
+    #[serde(default, alias = "embed_domain")]
     new_domain: String,
     #[serde(default)]
     status: i32,

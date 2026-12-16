@@ -177,26 +177,89 @@ pub fn derive_mux_site_base(api_base: &str) -> String {
     trimmed.to_string()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuxKeyEntry {
+    pub name: String,
+    pub api_key: String,
+    pub is_backup: bool,
+}
+
+fn push_mux_key_parts(
+    entries: &mut Vec<MuxKeyEntry>,
+    name: &str,
+    raw: &str,
+    is_backup: bool,
+) {
+    for part in raw.split(',') {
+        let t = part.trim();
+        if !t.is_empty() && !entries.iter().any(|e| e.api_key == t) {
+            entries.push(MuxKeyEntry {
+                name: name.to_string(),
+                api_key: t.to_string(),
+                is_backup,
+            });
+        }
+    }
+}
+
+fn trailing_account_number(name: &str) -> Option<u64> {
+    let trimmed = name.trim();
+    let digit_start = trimmed
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| c.is_ascii_digit())
+        .last()
+        .map(|(idx, _)| idx)?;
+    trimmed[digit_start..].parse::<u64>().ok()
+}
+
+/// Discovers all configured MirrorUploadX account keys in priority order:
+/// 1. `MirrorUploadX` (`is_backup = false`)
+/// 2. `MirrorUploadXBackup` (`is_backup = true`)
+/// 3. Any additional dynamic backup keys in `config.json` (e.g. `MirrorUploaderXBackup_3`,
+///    `MirrorUploadXBackup_2`, etc.) ordered by account number then naturally (`is_backup = true`).
+pub fn derive_mux_key_entries(cfg: &AppConfig) -> Vec<MuxKeyEntry> {
+    let mut entries: Vec<MuxKeyEntry> = Vec::new();
+    for (key_name, is_backup) in [("MirrorUploadX", false), ("MirrorUploadXBackup", true)] {
+        if let Some(raw) = cfg.get_key(key_name) {
+            push_mux_key_parts(&mut entries, key_name, &raw, is_backup);
+        }
+    }
+
+    let mut extras: Vec<(&String, &String)> = cfg
+        .api_keys
+        .iter()
+        .filter(|(k, v)| {
+            !k.eq_ignore_ascii_case("MirrorUploadX")
+                && !k.eq_ignore_ascii_case("MirrorUploadXBackup")
+                && AppConfig::is_mux_account_entry(k, v)
+        })
+        .collect();
+    extras.sort_by(|a, b| {
+        let num_a = trailing_account_number(a.0).unwrap_or(u64::MAX);
+        let num_b = trailing_account_number(b.0).unwrap_or(u64::MAX);
+        num_a
+            .cmp(&num_b)
+            .then_with(|| crate::orchestrator::natural_str_cmp(a.0, b.0))
+    });
+    for (k, v) in extras {
+        push_mux_key_parts(&mut entries, k, v, true);
+    }
+    entries
+}
+
 pub fn derive_mux_keys(cfg: &AppConfig) -> Vec<String> {
-    derive_mux_keys_labeled(cfg)
+    derive_mux_key_entries(cfg)
         .into_iter()
-        .map(|(key, _)| key)
+        .map(|e| e.api_key)
         .collect()
 }
 
 pub fn derive_mux_keys_labeled(cfg: &AppConfig) -> Vec<(String, bool)> {
-    let mut keys: Vec<(String, bool)> = Vec::new();
-    for (key_name, is_backup) in [("MirrorUploadX", false), ("MirrorUploadXBackup", true)] {
-        if let Some(raw) = cfg.get_key(key_name) {
-            for part in raw.split(',') {
-                let t = part.trim();
-                if !t.is_empty() && !keys.iter().any(|(k, _)| k == t) {
-                    keys.push((t.to_string(), is_backup));
-                }
-            }
-        }
-    }
-    keys
+    derive_mux_key_entries(cfg)
+        .into_iter()
+        .map(|e| (e.api_key, e.is_backup))
+        .collect()
 }
 
 pub fn mime_for_filename(name: &str) -> Option<&'static str> {
@@ -225,7 +288,6 @@ pub fn provider_slugs_for_role(role: MuxRole, file_size: u64) -> Vec<&'static st
             "byse-sx",
             "vidara",
             "streamorigin",
-            "uqload",
             "earnvids",
             "voe-sx",
             "google-drive",
@@ -241,7 +303,6 @@ pub fn provider_slugs_for_role(role: MuxRole, file_size: u64) -> Vec<&'static st
             "vidara",
             "streamorigin",
             "byse-sx",
-            "uqload",
             "earnvids",
             "voe-sx",
             "google-drive",
@@ -374,13 +435,59 @@ pub async fn upload_and_mirror(
     role: MuxRole,
     pb: Option<&ProgressBar>,
 ) -> anyhow::Result<MuxUploadResult> {
-    let keys = derive_mux_keys_labeled(cfg);
-    if keys.is_empty() {
+    let mut tried = HashSet::new();
+    upload_and_mirror_with_tracking(
+        clients,
+        cfg,
+        file_path,
+        file_name,
+        file_size,
+        role,
+        pb,
+        &mut tried,
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_and_mirror_with_tracking(
+    clients: &HttpClients,
+    cfg: &AppConfig,
+    file_path: &Path,
+    file_name: &str,
+    file_size: u64,
+    role: MuxRole,
+    pb: Option<&ProgressBar>,
+    tried_keys: &mut HashSet<String>,
+    extra_entries: &[MuxKeyEntry],
+) -> anyhow::Result<MuxUploadResult> {
+    let mut all_entries = derive_mux_key_entries(cfg);
+    for extra in extra_entries {
+        if !extra.api_key.trim().is_empty()
+            && !all_entries.iter().any(|e| e.api_key == extra.api_key)
+        {
+            all_entries.push(extra.clone());
+        }
+    }
+    if all_entries.is_empty() {
         return Err(anyhow::Error::new(MuxFailoverError {
             code: "NO_API_KEY".to_string(),
             message: "API Key `MirrorUploadX` belum dikonfigurasi".to_string(),
             is_quota: false,
             is_auth: true,
+        }));
+    }
+    let entries: Vec<MuxKeyEntry> = all_entries
+        .into_iter()
+        .filter(|e| !tried_keys.contains(&e.api_key))
+        .collect();
+    if entries.is_empty() {
+        return Err(anyhow::Error::new(MuxFailoverError {
+            code: "ALL_KEYS_EXHAUSTED".to_string(),
+            message: "Semua akun MirrorUploadX yang terpasang sudah habis kuota / ditolak".to_string(),
+            is_quota: true,
+            is_auth: false,
         }));
     }
     if file_size > MUX_MAX_BYTES {
@@ -396,18 +503,19 @@ pub async fn upload_and_mirror(
     }
 
     let api_base = derive_mux_api_base(cfg);
-    let total_keys = keys.len();
+    let total_keys = entries.len();
     let mut last_err: Option<anyhow::Error> = None;
 
-    for (idx, (api_key, is_backup)) in keys.into_iter().enumerate() {
-        let slugs = provider_slugs_for_account(role, file_size, is_backup);
+    for (idx, entry) in entries.iter().enumerate() {
+        tried_keys.insert(entry.api_key.clone());
+        let slugs = provider_slugs_for_account(role, file_size, entry.is_backup);
         if let Some(bar) = pb {
             bar.set_position(0);
         }
         match upload_and_mirror_with_base(
             clients,
             &api_base,
-            &api_key,
+            &entry.api_key,
             &cfg.upload_settings,
             file_path,
             file_name,
@@ -426,7 +534,10 @@ pub async fn upload_and_mirror(
                 last_err = Some(e);
                 if try_next_key && idx + 1 < total_keys {
                     if let Some(bar) = pb {
-                        bar.println("  ⚠ MirrorUploadX akun utama penuh/ditolak, mencoba MirrorUploadXBackup...");
+                        bar.println(format!(
+                            "  ⚠ Akun {} penuh/ditolak, mencoba {}...",
+                            entry.name, entries[idx + 1].name
+                        ));
                     }
                     continue;
                 }
@@ -818,7 +929,6 @@ pub const MUX_STREAM_HOSTS: &[&str] = &[
     "vidara",
     "streamorigin",
     "byse",
-    "uqload",
     "earnvids",
     "voe",
 ];
@@ -1310,6 +1420,17 @@ fn is_settled(hosts: &HashMap<String, MirrorHostEntry>, canonical: &str) -> bool
     )
 }
 
+/// Checks whether a host is settled, also treating slugs omitted from a non-empty `job.tasks`
+/// response (for example, `byse-sx` skipped by MirrorUploadX while in `maintenance`) as settled
+/// so polling does not stall waiting on tasks the server never created.
+fn is_settled_or_omitted(hosts: &HashMap<String, MirrorHostEntry>, canonical: &str) -> bool {
+    match hosts.get(canonical).map(|e| &e.status) {
+        Some(MirrorHostStatus::Success | MirrorHostStatus::Failed) => true,
+        Some(MirrorHostStatus::Pending | MirrorHostStatus::Retrying) => false,
+        None => !hosts.is_empty(),
+    }
+}
+
 fn is_mux_poll_satisfied(
     hosts: &HashMap<String, MirrorHostEntry>,
     role: MuxRole,
@@ -1338,11 +1459,10 @@ fn is_mux_poll_satisfied(
                 "byse-sx",
                 "vidara",
                 "streamorigin",
-                "uqload",
                 "earnvids",
                 "voe-sx",
             ] {
-                if want(slug) && !is_settled(hosts, &normalize_mux_slug(slug)) {
+                if want(slug) && !is_settled_or_omitted(hosts, &normalize_mux_slug(slug)) {
                     return false;
                 }
             }
@@ -1350,21 +1470,21 @@ fn is_mux_poll_satisfied(
             let vidara_ok = hosts.get("vidara").map(|e| &e.status) == Some(&MirrorHostStatus::Success);
             if want("mirroredto")
                 && !vidara_ok
-                && !is_settled(hosts, "mirroredto")
+                && !is_settled_or_omitted(hosts, "mirroredto")
                 && elapsed < Duration::from_secs(60)
             {
                 return false;
             }
         } else if elapsed < Duration::from_secs(40) {
             for slug in ["byse-sx", "vidara", "streamorigin"] {
-                if want(slug) && !is_settled(hosts, &normalize_mux_slug(slug)) {
+                if want(slug) && !is_settled_or_omitted(hosts, &normalize_mux_slug(slug)) {
                     return false;
                 }
             }
         }
     } else {
         // For Batch: if mirroredto was requested (<= 1 GiB), wait for mirroredto up to 45s alongside drive
-        if want("mirroredto") && !is_settled(hosts, "mirroredto") && elapsed < Duration::from_secs(45) {
+        if want("mirroredto") && !is_settled_or_omitted(hosts, "mirroredto") && elapsed < Duration::from_secs(45) {
             return false;
         }
     }
@@ -1373,7 +1493,7 @@ fn is_mux_poll_satisfied(
     //    before continuing; MirrorUploadX keeps updating https://mirroruploadx.com/f/<slug> on its backend.
     if elapsed < Duration::from_secs(25) {
         for slug in requested_slugs {
-            if !is_settled(hosts, &normalize_mux_slug(slug)) {
+            if !is_settled_or_omitted(hosts, &normalize_mux_slug(slug)) {
                 return false;
             }
         }
@@ -1630,7 +1750,6 @@ mod tests {
             ("googledrive".to_string(), mk_entry(MirrorHostStatus::Success)),
             ("mirroredto".to_string(), mk_entry(MirrorHostStatus::Pending)),
             ("earnvids".to_string(), mk_entry(MirrorHostStatus::Pending)),
-            ("uqload".to_string(), mk_entry(MirrorHostStatus::Pending)),
             ("voe".to_string(), mk_entry(MirrorHostStatus::Pending)),
         ]);
 
@@ -1640,7 +1759,6 @@ mod tests {
         // Once fallback stream (earnvids) + mirroredto settle, MKV polling finishes cleanly
         // even if slow secondary hosts like filester are still pending after 25s
         hosts.insert("earnvids".to_string(), mk_entry(MirrorHostStatus::Success));
-        hosts.insert("uqload".to_string(), mk_entry(MirrorHostStatus::Failed));
         hosts.insert("voe".to_string(), mk_entry(MirrorHostStatus::Failed));
         hosts.insert("mirroredto".to_string(), mk_entry(MirrorHostStatus::Success));
         assert!(is_mux_poll_satisfied(&hosts, MuxRole::Mkv, &slugs, Duration::from_secs(30)));
@@ -1654,7 +1772,7 @@ mod tests {
             ("byse".to_string(), mk_entry(MirrorHostStatus::Success)),
             ("streamorigin".to_string(), mk_entry(MirrorHostStatus::Success)),
             ("googledrive".to_string(), mk_entry(MirrorHostStatus::Success)),
-            ("uqload".to_string(), mk_entry(MirrorHostStatus::Pending)),
+            ("earnvids".to_string(), mk_entry(MirrorHostStatus::Pending)),
             ("filester".to_string(), mk_entry(MirrorHostStatus::Pending)),
         ]);
 
@@ -1678,12 +1796,13 @@ mod tests {
     #[test]
     fn test_mux_poll_satisfied_mkv_skips_mirrored_and_slow_vidara_once_3_streams_and_gdrive_ready() {
         let slugs = provider_slugs_for_role(MuxRole::Mkv, 400 * 1024 * 1024);
+        assert!(!slugs.contains(&"uqload"));
         // Case A: Vidara failed (e.g. provider_unavailable), but 3 streams + GDrive already succeeded
         let hosts_vidara_failed = HashMap::from([
             ("vidara".to_string(), mk_entry(MirrorHostStatus::Failed)),
             ("streamorigin".to_string(), mk_entry(MirrorHostStatus::Success)),
             ("byse".to_string(), mk_entry(MirrorHostStatus::Success)),
-            ("uqload".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("earnvids".to_string(), mk_entry(MirrorHostStatus::Success)),
             ("googledrive".to_string(), mk_entry(MirrorHostStatus::Success)),
             ("mirroredto".to_string(), mk_entry(MirrorHostStatus::Pending)),
         ]);
@@ -1700,7 +1819,7 @@ mod tests {
             ("vidara".to_string(), mk_entry(MirrorHostStatus::Retrying)),
             ("streamorigin".to_string(), mk_entry(MirrorHostStatus::Success)),
             ("byse".to_string(), mk_entry(MirrorHostStatus::Success)),
-            ("uqload".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("voe".to_string(), mk_entry(MirrorHostStatus::Success)),
             ("googledrive".to_string(), mk_entry(MirrorHostStatus::Success)),
         ]);
         assert!(!is_mux_poll_satisfied(
@@ -1714,6 +1833,21 @@ mod tests {
             MuxRole::Mkv,
             &slugs,
             Duration::from_secs(41)
+        ));
+
+        // Case C: `byse-sx` omitted by MirrorUploadX (maintenance) + `earnvids` failed -> `voe` settles cleanly before 40s
+        let hosts_byse_maintenance = HashMap::from([
+            ("vidara".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("streamorigin".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("earnvids".to_string(), mk_entry(MirrorHostStatus::Failed)),
+            ("voe".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("googledrive".to_string(), mk_entry(MirrorHostStatus::Success)),
+        ]);
+        assert!(is_mux_poll_satisfied(
+            &hosts_byse_maintenance,
+            MuxRole::Mkv,
+            &slugs,
+            Duration::from_secs(26)
         ));
     }
 }

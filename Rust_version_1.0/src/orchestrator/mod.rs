@@ -154,7 +154,7 @@ pub fn detect_folder_role(dir: &Path) -> FolderMediaRole {
     FolderMediaRole::Any
 }
 
-fn natural_str_cmp(a: &str, b: &str) -> CmpOrdering {
+pub(crate) fn natural_str_cmp(a: &str, b: &str) -> CmpOrdering {
     let mut ai = a.char_indices().peekable();
     let mut bi = b.char_indices().peekable();
 
@@ -956,14 +956,311 @@ async fn rescue_vidara_from_mirrored(
     }
 }
 
+pub const MIRRORED_FALLBACK_NOTICE: &str =
+    "Sistem akan melanjutkan proses upload ke provider Mirrored.to! Pastikan setup Host Favorit Anda di Mirrored.to sudah benar!";
+pub const MUX_CONNECTIONS_URL: &str = "https://mirroruploadx.com/id/connections";
+pub const MUX_MONETIZATION_URL: &str = "https://mirroruploadx.com/id/monetization";
+const MUX_SETUP_STREAM_HOSTS: &str = "Byse, Vidara, Stream Origin, EarnVids, Voe.sx";
+const MUX_SETUP_DOWNLOAD_HOSTS: &str =
+    "Google Drive (OAuth), FreeDL, Pixeldrain, UploadG, ZincDrive (Batch <= 4 GiB), Mirrored.to (<= 1 GiB)";
+const MUX_SETUP_OPTIONAL_HOSTS: &str = "OdinFile, Filester, MegaUp";
+
+/// Builds the plain-text MirrorUploadX account setup checklist (Koneksi hosts & Ouo.io Monetisasi).
+pub fn format_mux_account_setup_guide() -> String {
+    format!(
+        "Panduan Setup Akun MirrorUploadX Baru:\n\
+         - Halaman Koneksi ({}):\n\
+           * Stream (wajib): {} (Byse otomatis dilewati MUX jika maintenance)\n\
+           * Download/Mirror (wajib): {}\n\
+           * Guest/Opsional: {} (Dropcube otomatis guest upload & tidak ada di halaman Koneksi)\n\
+         - Halaman Monetisasi ({}):\n\
+           * WAJIB aktifkan & isi API Key Ouo.io untuk monetisasi shortlink!",
+        MUX_CONNECTIONS_URL,
+        MUX_SETUP_STREAM_HOSTS,
+        MUX_SETUP_DOWNLOAD_HOSTS,
+        MUX_SETUP_OPTIONAL_HOSTS,
+        MUX_MONETIZATION_URL
+    )
+}
+
+/// Displays the MirrorUploadX Koneksi host checklist and Ouo.io Monetisasi reminder in the CLI.
+pub fn print_mux_account_setup_guide() {
+    println!(
+        "\n  {} {}",
+        style("[Checklist Setup Akun MirrorUploadX Baru]").cyan().bold(),
+        style(MUX_CONNECTIONS_URL).underlined()
+    );
+    println!(
+        "    • {} -> wajib hubungkan:",
+        style("Koneksi Host").white().bold()
+    );
+    println!(
+        "      - Stream: {} {}",
+        style(MUX_SETUP_STREAM_HOSTS).green(),
+        style("(Byse otomatis dilewati MUX saat maintenance)").dim()
+    );
+    println!(
+        "      - Download/Mirror: {}",
+        style(MUX_SETUP_DOWNLOAD_HOSTS).green()
+    );
+    println!(
+        "      - Guest/Opsional: {} {}",
+        style(MUX_SETUP_OPTIONAL_HOSTS).dim(),
+        style("(Dropcube otomatis guest upload — tidak tampil di /id/connections)").cyan()
+    );
+    println!(
+        "    {} {} -> {}",
+        style("⚠").yellow().bold(),
+        style(format!("Monetisasi ({})", MUX_MONETIZATION_URL))
+            .yellow()
+            .bold(),
+        style("WAJIB aktifkan & isi API Key Ouo.io!").yellow().bold()
+    );
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MuxFailoverPromptDecision {
+    AddAccount {
+        provider_name: String,
+        api_key: String,
+    },
+    FallbackToMirrored,
+}
+
+fn prompt_cli_mux_failover(
+    file_name: &str,
+    tried_names: &[String],
+    err: &anyhow::Error,
+    file_size: u64,
+) -> MuxFailoverPromptDecision {
+    println!(
+        "\n{} File: {}",
+        style("[MirrorUploadX Habis Kuota / Failover]").yellow().bold(),
+        style(file_name).cyan()
+    );
+    println!("  Alasan: {}", style(err).red());
+    if !tried_names.is_empty() {
+        println!("  Akun dicoba: {}", style(tried_names.join(", ")).dim());
+    }
+    println!(
+        "  {} Tambahkan Nama Provider & API Key akun MirrorUploadX baru untuk melanjutkan upload.",
+        style("ℹ").cyan()
+    );
+    print_mux_account_setup_guide();
+    println!();
+
+    loop {
+        let name_input: String = dialoguer::Input::new()
+            .with_prompt("Nama Provider MirrorUploadX baru (misal: MirrorUploaderXBackup_3, Enter untuk kosongkan)")
+            .allow_empty(true)
+            .interact_text()
+            .unwrap_or_default();
+        let clean_name = name_input.trim().to_string();
+
+        let key_input: String = if clean_name.is_empty() {
+            String::new()
+        } else {
+            dialoguer::Input::new()
+                .with_prompt(format!(
+                    "API KEY akun MirrorUploadX baru untuk '{}' (Enter untuk kosongkan)",
+                    clean_name
+                ))
+                .allow_empty(true)
+                .interact_text()
+                .unwrap_or_default()
+        };
+        let clean_key = key_input.trim().to_string();
+
+        if !clean_name.is_empty() && !clean_key.is_empty() {
+            if clean_name.eq_ignore_ascii_case("MirrorUploadXApiBase") {
+                println!(
+                    "  {} '{}' adalah key URL endpoint, bukan nama akun. Gunakan nama seperti MirrorUploaderXBackup_3.",
+                    style("⚠").yellow().bold(),
+                    clean_name
+                );
+                continue;
+            }
+            return MuxFailoverPromptDecision::AddAccount {
+                provider_name: clean_name,
+                api_key: clean_key,
+            };
+        }
+
+        println!(
+            "\n  {} {}",
+            style("⚠").yellow().bold(),
+            style(MIRRORED_FALLBACK_NOTICE).yellow().bold()
+        );
+        if file_size > mirrored::MIRRORED_MAX_BYTES {
+            println!(
+                "  {} Catatan: ukuran file ({}) melebihi batas 1024 MB Mirrored.to, sehingga setelah konfirmasi sistem akan fallback ke Google Drive / Direct API.",
+                style("ℹ").cyan(),
+                format_human_size(file_size)
+            );
+        }
+
+        let confirm_opts = [
+            "Ya, lanjutkan proses upload ke Mirrored.to",
+            "Tidak, input Nama Provider & API Key MirrorUploadX baru",
+        ];
+        let sel = dialoguer::Select::new()
+            .with_prompt("Yakin lanjut fallback ke Mirrored.to?")
+            .items(&confirm_opts)
+            .default(0)
+            .interact()
+            .unwrap_or(0);
+        if sel == 0 {
+            return MuxFailoverPromptDecision::FallbackToMirrored;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn attempt_mux_upload_with_failover_prompt<F>(
+    clients: &HttpClients,
+    cfg: &mut AppConfig,
+    mp: &MultiProgress,
+    file_path: &Path,
+    file_name: &str,
+    file_size: u64,
+    role_label: &str,
+    mux_role: mirroruploadx::MuxRole,
+    allow_interactive_fallback: bool,
+    skip_mux_prompt: &mut bool,
+    mut prompt_fn: F,
+) -> anyhow::Result<mirroruploadx::MuxUploadResult>
+where
+    F: FnMut(&str, &[String], &anyhow::Error, u64) -> MuxFailoverPromptDecision,
+{
+    let mut tried_keys: HashSet<String> = HashSet::new();
+    let mut extra_entries: Vec<mirroruploadx::MuxKeyEntry> = Vec::new();
+
+    loop {
+        let pb = new_progress_bar(mp, &format!("[MUX {}]", role_label), file_size);
+        match mirroruploadx::upload_and_mirror_with_tracking(
+            clients,
+            cfg,
+            file_path,
+            file_name,
+            file_size,
+            mux_role,
+            Some(&pb),
+            &mut tried_keys,
+            &extra_entries,
+        )
+        .await
+        {
+            Ok(res) => {
+                if !pb.is_finished() {
+                    pb.finish_with_message("Upload selesai");
+                }
+                return Ok(res);
+            }
+            Err(e) => {
+                let is_too_large = e
+                    .downcast_ref::<mirroruploadx::MuxFailoverError>()
+                    .is_some_and(|fe| fe.code == "FILE_TOO_LARGE");
+                if is_too_large {
+                    if !pb.is_finished() {
+                        pb.abandon_with_message("Melebihi batas 5 GiB");
+                    }
+                    return Err(e);
+                }
+
+                // Check if user edited `config.json` externally mid-run with a new key
+                let synced = cfg.sync_mux_keys_from_disk();
+                let has_untried_key = mirroruploadx::derive_mux_key_entries(cfg)
+                    .into_iter()
+                    .any(|entry| !tried_keys.contains(&entry.api_key));
+                if !synced.is_empty() && has_untried_key {
+                    pb.finish_and_clear();
+                    println!(
+                        "  {} Terdeteksi akun MirrorUploadX baru di {} ({}) — melanjutkan upload...",
+                        style("🔄").cyan().bold(),
+                        CONFIG_FILE,
+                        synced.join(", ")
+                    );
+                    continue;
+                }
+
+                if !allow_interactive_fallback || *skip_mux_prompt {
+                    if !pb.is_finished() {
+                        pb.abandon_with_message("Failover ke Mirrored.to");
+                    }
+                    return Err(e);
+                }
+
+                pb.finish_and_clear();
+                drop(pb);
+
+                let tried_names: Vec<String> = mirroruploadx::derive_mux_key_entries(cfg)
+                    .into_iter()
+                    .chain(extra_entries.iter().cloned())
+                    .filter(|entry| tried_keys.contains(&entry.api_key))
+                    .map(|entry| entry.name)
+                    .collect();
+
+                match prompt_fn(file_name, &tried_names, &e, file_size) {
+                    MuxFailoverPromptDecision::AddAccount {
+                        provider_name,
+                        api_key,
+                    } => {
+                        let clean_name = provider_name.trim().to_string();
+                        let clean_key = api_key.trim().to_string();
+                        if clean_name.is_empty() || clean_key.is_empty() {
+                            *skip_mux_prompt = true;
+                            return Err(e);
+                        }
+                        let save_path = cfg
+                            .active_config_path()
+                            .unwrap_or_else(|| Path::new(CONFIG_FILE).to_path_buf());
+                        if let Err(se) = cfg.save_api_key(&save_path, &clean_name, &clean_key) {
+                            cfg.set_key(&clean_name, &clean_key);
+                            println!(
+                                "  {} Gagal menyimpan '{}' ke {}: {}",
+                                style("⚠").yellow(),
+                                clean_name,
+                                save_path.display(),
+                                se
+                            );
+                        } else {
+                            println!(
+                                "  {} Akun '{}' tersimpan ke {}! Melanjutkan proses upload...",
+                                style("✓").green().bold(),
+                                clean_name,
+                                save_path.display()
+                            );
+                        }
+                        if !AppConfig::is_mux_account_entry(&clean_name, &clean_key) {
+                            extra_entries.push(mirroruploadx::MuxKeyEntry {
+                                name: clean_name,
+                                api_key: clean_key,
+                                is_backup: true,
+                            });
+                        }
+                        continue;
+                    }
+                    MuxFailoverPromptDecision::FallbackToMirrored => {
+                        *skip_mux_prompt = true;
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn prepare_media_source(
     clients: &HttpClients,
-    cfg: &AppConfig,
+    cfg: &mut AppConfig,
     mp: &MultiProgress,
     hist_path: &Path,
     file_path: &Path,
     role_label: &str,
     mux_role: mirroruploadx::MuxRole,
+    allow_interactive_fallback: bool,
+    skip_mux_prompt: &mut bool,
     warnings: &mut Vec<String>,
 ) -> anyhow::Result<PreparedMediaSource> {
     let meta_fs = std::fs::metadata(file_path)?;
@@ -986,25 +1283,35 @@ async fn prepare_media_source(
     let mut mux_job_ctx: Option<(String, String, String)> = None;
     let mut gdrive_was_pending = false;
 
+    let synced_mux = cfg.sync_mux_keys_from_disk();
+    if !synced_mux.is_empty() {
+        println!(
+            "  {} Terdeteksi akun MirrorUploadX baru di {}: {}",
+            style("🔄").cyan().bold(),
+            CONFIG_FILE,
+            synced_mux.join(", ")
+        );
+    }
+
     // 1. Primary path: MirrorUploadX (up to 5 GiB)
     let has_mux_key = !mirroruploadx::derive_mux_keys(cfg).is_empty();
     if has_mux_key && file_size <= mirroruploadx::MUX_MAX_BYTES {
-        let pb = new_progress_bar(mp, &format!("[MUX {}]", role_label), file_size);
-        match mirroruploadx::upload_and_mirror(
+        match attempt_mux_upload_with_failover_prompt(
             clients,
             cfg,
+            mp,
             file_path,
             &file_name,
             file_size,
+            role_label,
             mux_role,
-            Some(&pb),
+            allow_interactive_fallback,
+            skip_mux_prompt,
+            prompt_cli_mux_failover,
         )
         .await
         {
             Ok(res) => {
-                if !pb.is_finished() {
-                    pb.finish_with_message("Upload selesai");
-                }
                 used_mirror_upload_x = true;
                 byse_skipped = false; // MirrorUploadX Byse accepts files > 500 MB
                 mirror_url = Some(res.share_url.clone());
@@ -1060,9 +1367,6 @@ async fn prepare_media_source(
                 gdrive_was_pending = false;
             }
             Err(e) => {
-                if !pb.is_finished() {
-                    pb.abandon_with_message("Failover ke Mirrored.to");
-                }
                 warnings.push(format!(
                     "MirrorUploadX {} gagal ({}); beralih ke fallback Mirrored.to / Direct API.",
                     role_label, e
@@ -1351,10 +1655,11 @@ pub async fn run_episode_workflow_interactive_with_clients(
     let mut mp4_has_server_3 = false;
     let mut mp4_download_group_idx: Option<usize> = None;
     let mut use_6_server_mux_mode = true;
+    let mut skip_mux_prompt = false;
 
     // =========================================================
     // TAHAP 1: PROCESS MKV TERLEBIH DAHULU
-    // - Mode MirrorUploadX (Server 4-6 MKV): Server 4 (Vidara->...), Server 5 (StreamOrigin->...), Server 6 (Byse->...)
+    // - Mode MirrorUploadX (Server 4-6 MKV): Server 4 (Vidara->...), Server 5 (StreamOrigin->...), Server 6 (Byse->Vidara->StreamOrigin->EarnVids->Voe->...)
     // - Mode Fallback Mirrored.to (Server 1-3 total): Server 2 (Vidara->Byse->Voe->GDPlayer)
     // =========================================================
     if let Some(mkv_path) = &job.mkv_path {
@@ -1366,6 +1671,8 @@ pub async fn run_episode_workflow_interactive_with_clients(
             mkv_path,
             "MKV",
             mirroruploadx::MuxRole::Mkv,
+            job.allow_interactive_fallback,
+            &mut skip_mux_prompt,
             &mut warnings,
         )
         .await?;
@@ -1490,6 +1797,8 @@ pub async fn run_episode_workflow_interactive_with_clients(
             mp4_path,
             "MP4",
             mirroruploadx::MuxRole::Mp4,
+            job.allow_interactive_fallback,
+            &mut skip_mux_prompt,
             &mut warnings,
         )
         .await?;
@@ -1820,6 +2129,7 @@ async fn upload_single_batch_file(
     file_path: &Path,
     bar_label: &str,
     allow_interactive_fallback: bool,
+    skip_mux_prompt: &mut bool,
     skipped_prompts: &mut HashSet<DriveCopyProvider>,
     warnings: &mut Vec<String>,
 ) -> anyhow::Result<(
@@ -1841,6 +2151,8 @@ async fn upload_single_batch_file(
         file_path,
         role_tag,
         mirroruploadx::MuxRole::Batch,
+        allow_interactive_fallback,
+        skip_mux_prompt,
         warnings,
     )
     .await?;
@@ -1939,6 +2251,7 @@ pub async fn run_batch_group_workflow_interactive(
     let mut raw_pending_copies: Vec<(DriveCopyProvider, String, String, u64, String, bool)> =
         Vec::new();
     let mut skipped_prompts: HashSet<DriveCopyProvider> = HashSet::new();
+    let mut skip_mux_prompt = false;
 
     let mut ordered: Vec<(&str, PathBuf)> = Vec::new();
     if let Some(mkv_path) = job.mkv_path {
@@ -1961,6 +2274,7 @@ pub async fn run_batch_group_workflow_interactive(
             &file_path,
             bar_label,
             job.allow_interactive_fallback,
+            &mut skip_mux_prompt,
             &mut skipped_prompts,
             &mut warnings,
         )
@@ -2019,6 +2333,7 @@ pub async fn run_batch_workflow(
     let mut warnings = Vec::new();
     let mut derived_title = job.title_override.clone();
     let mut skipped_prompts: HashSet<DriveCopyProvider> = HashSet::new();
+    let mut skip_mux_prompt = false;
 
     for file_path in &job.files {
         let (clean_title, entry, _, _) = upload_single_batch_file(
@@ -2030,6 +2345,7 @@ pub async fn run_batch_workflow(
             file_path,
             "[GDrive Batch]",
             job.allow_interactive_fallback,
+            &mut skip_mux_prompt,
             &mut skipped_prompts,
             &mut warnings,
         )
@@ -2056,7 +2372,6 @@ pub const SERVER_1_MUX_CHAIN: &[&str] = &[
     "byse",
     "vidara",
     "streamorigin",
-    "uqload",
     "earnvids",
     "voe",
     "gdplayer",
@@ -2065,7 +2380,6 @@ pub const SERVER_2_MUX_CHAIN: &[&str] = &[
     "vidara",
     "byse",
     "streamorigin",
-    "uqload",
     "earnvids",
     "voe",
     "gdplayer",
@@ -2074,7 +2388,6 @@ pub const SERVER_4_MUX_CHAIN: &[&str] = &[
     "vidara",
     "byse",
     "streamorigin",
-    "uqload",
     "earnvids",
     "voe",
     "gdplayer",
@@ -2083,7 +2396,6 @@ pub const SERVER_5_MUX_CHAIN: &[&str] = &[
     "streamorigin",
     "byse",
     "vidara",
-    "uqload",
     "earnvids",
     "voe",
     "gdplayer",
@@ -2092,7 +2404,6 @@ pub const SERVER_6_MUX_CHAIN: &[&str] = &[
     "byse",
     "vidara",
     "streamorigin",
-    "uqload",
     "earnvids",
     "voe",
     "gdplayer",
@@ -2518,6 +2829,17 @@ pub async fn preflight_before_auto_queue(cfg: &mut AppConfig, check_gdrive: bool
         "\n{}",
         style("=== PEMERIKSAAN SESI SEBELUM MODE OTOMATIS (TINGGAL TIDUR) ===").cyan().bold()
     );
+
+    let mux_entries = mirroruploadx::derive_mux_key_entries(cfg);
+    if !mux_entries.is_empty() {
+        let names: Vec<&str> = mux_entries.iter().map(|e| e.name.as_str()).collect();
+        println!(
+            "  {} Akun MirrorUploadX siap ({}): {}",
+            style("•").cyan(),
+            mux_entries.len(),
+            style(names.join(" -> ")).green()
+        );
+    }
 
     if check_gdrive || cfg.get_key("GoogleDrive").is_some() {
         println!("  {} Memeriksa token Google Drive...", style("•").cyan());

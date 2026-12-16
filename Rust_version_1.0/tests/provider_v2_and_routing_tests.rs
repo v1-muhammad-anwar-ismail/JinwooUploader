@@ -4,8 +4,10 @@ use jinwoo_uploader::core::http::HttpClients;
 use jinwoo_uploader::manifest::{DownloadGroupEntry, DownloadLinkItem, EpisodeManifest};
 use jinwoo_uploader::orchestrator::{
     DriveCopyLinkOptions, DriveCopyProvider, EpisodeJobInput, LEGACY_S1_CHAIN, LEGACY_S2_CHAIN,
+    MIRRORED_FALLBACK_NOTICE, MUX_CONNECTIONS_URL, MUX_MONETIZATION_URL, MuxFailoverPromptDecision,
     PendingDriveCopyItem, SERVER_1_MUX_CHAIN, SERVER_2_MUX_CHAIN, SERVER_4_MUX_CHAIN,
-    SERVER_5_MUX_CHAIN, SERVER_6_MUX_CHAIN, convert_pending_drive_copies_for_manifest_with_history,
+    SERVER_5_MUX_CHAIN, SERVER_6_MUX_CHAIN, attempt_mux_upload_with_failover_prompt,
+    convert_pending_drive_copies_for_manifest_with_history, format_mux_account_setup_guide,
     parse_media_meta_with_folder_context, resolve_all_drive_copy_links, resolve_server_1,
     resolve_server_2, resolve_server_with_chain, run_episode_workflow_interactive_with_clients,
     sort_download_links,
@@ -15,8 +17,9 @@ use jinwoo_uploader::providers::gdplayer::remote_from_gdrive_with_base as gdplay
 use jinwoo_uploader::providers::gdshare::remote_from_gdrive_with_base;
 use jinwoo_uploader::providers::mirrored::{MirrorHostEntry, MirrorHostStatus};
 use jinwoo_uploader::providers::mirroruploadx::{
-    MuxRole, format_video_embed_url, is_mux_failover_error, provider_slugs_for_account,
-    provider_slugs_for_role, upload_and_mirror, upload_and_mirror_with_base,
+    MuxRole, derive_mux_key_entries, format_video_embed_url, is_mux_failover_error,
+    provider_slugs_for_account, provider_slugs_for_role, upload_and_mirror,
+    upload_and_mirror_with_base,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -524,7 +527,17 @@ async fn test_server_chains_mux_dedup_and_gdplayer_last_resort() {
     ).await;
     assert_eq!(s1_mux.server, Some(("byse".to_string(), "https://bysewihe.com/e/BYSE1".to_string())));
 
-    // Server 2 skips `byse` (already used in Server 1) -> picks `vidara`; when `vidara` missing -> `streamorigin` -> `uqload` -> `earnvids` -> `voe`
+    // Server 2 skips `byse` (already used in Server 1) -> picks `vidara`; when `vidara` & `streamorigin` fail -> `earnvids` (ignoring `uqload`) -> `voe`
+    for chain in [
+        SERVER_1_MUX_CHAIN,
+        SERVER_2_MUX_CHAIN,
+        SERVER_4_MUX_CHAIN,
+        SERVER_5_MUX_CHAIN,
+        SERVER_6_MUX_CHAIN,
+    ] {
+        assert!(!chain.contains(&"uqload"), "uqload must be removed from MUX chain: {:?}", chain);
+    }
+
     let s2_mux = resolve_server_with_chain(
         "Server 2", SERVER_2_MUX_CHAIN, &clients, &cfg, &mp, &media_file, "Episode.mp4", 15, false,
         &hosts_all_ok, None, &mut mp4_used, &mut mp4_attempted, &mut warnings,
@@ -537,14 +550,30 @@ async fn test_server_chains_mux_dedup_and_gdplayer_last_resort() {
         ("streamorigin".to_string(), mk(MirrorHostStatus::Failed, None)),
         ("uqload".to_string(), mk(MirrorHostStatus::Success, Some("https://uqload.vc/embed-UQ1.html"))),
         ("earnvids".to_string(), mk(MirrorHostStatus::Success, Some("https://morencius.com/embed/EV1"))),
+        ("voe".to_string(), mk(MirrorHostStatus::Success, Some("https://voe.sx/e/VOE_MIR"))),
     ]);
-    let mut used_uq = HashSet::from(["byse".to_string()]);
-    let mut att_uq = HashSet::new();
-    let s2_uq = resolve_server_with_chain(
+    let mut used_ev = HashSet::from(["byse".to_string()]);
+    let mut att_ev = HashSet::new();
+    let s2_ev = resolve_server_with_chain(
         "Server 2", SERVER_2_MUX_CHAIN, &clients, &cfg, &mp, &media_file, "Episode.mp4", 15, false,
-        &hosts_fallback_mp4, None, &mut used_uq, &mut att_uq, &mut warnings,
+        &hosts_fallback_mp4, None, &mut used_ev, &mut att_ev, &mut warnings,
     ).await;
-    assert_eq!(s2_uq.server, Some(("uqload".to_string(), "https://uqload.vc/embed-UQ1.html".to_string())));
+    assert_eq!(s2_ev.server, Some(("earnvids".to_string(), "https://morencius.com/embed/EV1".to_string())));
+
+    // When `earnvids` fails (e.g. daily upload limit), Server 6 falls back to long-retention `voe`
+    let hosts_mkv_earnvids_failed = HashMap::from([
+        ("vidara".to_string(), mk(MirrorHostStatus::Success, Some("https://vidaraa.cc/e/VID1"))),
+        ("streamorigin".to_string(), mk(MirrorHostStatus::Success, Some("https://embedorigin.cc/e/SO1"))),
+        ("earnvids".to_string(), mk(MirrorHostStatus::Failed, None)),
+        ("voe".to_string(), mk(MirrorHostStatus::Success, Some("https://voe.sx/e/VOE_MIR"))),
+    ]);
+    let mut used_s6 = HashSet::from(["vidara".to_string(), "streamorigin".to_string()]);
+    let mut att_s6 = HashSet::new();
+    let s6_voe = resolve_server_with_chain(
+        "Server 6", SERVER_6_MUX_CHAIN, &clients, &cfg, &mp, &media_file, "Episode.mkv", 15, false,
+        &hosts_mkv_earnvids_failed, None, &mut used_s6, &mut att_s6, &mut warnings,
+    ).await;
+    assert_eq!(s6_voe.server, Some(("voe".to_string(), "https://voe.sx/e/VOE_MIR".to_string())));
 
     // MKV Servers 4 -> 5 -> 6 deduplication: Vidara -> Stream Origin -> Byse
     let mut mkv_used = HashSet::new();
@@ -1052,6 +1081,9 @@ async fn test_mirroruploadx_resumable_polling_rescue_6_server_episode_and_failov
     assert!(slugs_mp4_small.contains(&"byse-sx"));
     assert!(slugs_mp4_small.contains(&"vidara"));
     assert!(slugs_mp4_small.contains(&"streamorigin"));
+    assert!(slugs_mp4_small.contains(&"earnvids"));
+    assert!(slugs_mp4_small.contains(&"voe-sx"));
+    assert!(!slugs_mp4_small.contains(&"uqload"));
     assert!(slugs_mp4_small.contains(&"google-drive"));
     // Primary keeps dropcube, filester, megaup
     assert!(slugs_mp4_small.contains(&"dropcube"));
@@ -1212,7 +1244,6 @@ async fn test_mirroruploadx_resumable_polling_rescue_6_server_episode_and_failov
                                     {{"providerSlug":"vidara","status":"failed","errorCode":"UPLOAD_UNCONFIRMED"}},
                                     {{"providerSlug":"mirroredto","status":"succeeded","mirrorUrl":"{}/files/RESCUEMP4/Ep01.mp4_links"}},
                                     {{"providerSlug":"streamorigin","status":"succeeded","mirrorUrl":"https://embedorigin.cc/e/MUXSOMP4"}},
-                                    {{"providerSlug":"uqload","status":"succeeded","mirrorUrl":"https://uqload.vc/UQMP4.html"}},
                                     {{"providerSlug":"earnvids","status":"succeeded","mirrorUrl":"https://earnvids.com/EVMP4"}},
                                     {{"providerSlug":"voe","status":"succeeded","mirrorUrl":"https://voe.sx/VOEMP4"}},
                                     {{"providerSlug":"google-drive","status":"succeeded","mirrorUrl":"https://drive.google.com/file/d/1MuxMp4DriveId/view"}}
@@ -1228,7 +1259,6 @@ async fn test_mirroruploadx_resumable_polling_rescue_6_server_episode_and_failov
                             {"providerSlug":"vidara","status":"succeeded","mirrorUrl":"https://vidara.so/e/MUXVIDMKV"},
                             {"providerSlug":"streamorigin","status":"succeeded","mirrorUrl":"https://embedorigin.cc/e/MUXSOMKV"},
                             {"providerSlug":"byse","status":"succeeded","mirrorUrl":"https://byse.sx/d/MUXBYSEMKV"},
-                            {"providerSlug":"uqload","status":"succeeded","mirrorUrl":"https://uqload.vc/UQMKV.html"},
                             {"providerSlug":"earnvids","status":"succeeded","mirrorUrl":"https://earnvids.com/EVMKV"},
                             {"providerSlug":"voe","status":"succeeded","mirrorUrl":"https://voe.sx/VOEMKV"},
                             {"providerSlug":"google-drive","status":"succeeded","mirrorUrl":"https://drive.google.com/file/d/1MuxMkvDriveId/view"}
@@ -1515,7 +1545,7 @@ async fn test_mkv_vidara_unavailable_and_single_post_no_reupload_after_payload()
                     )
                 } else if first_line.starts_with("GET /api/v1/mirror-tasks/j_mkv_u") {
                     // Vidara failed with "provider_unavailable" + Mirrored.to ALSO failed Vidara,
-                    // while streamorigin, byse, uqload & google-drive all succeeded.
+                    // while streamorigin, byse, earnvids & google-drive all succeeded.
                     http_json(
                         "200 OK",
                         &format!(
@@ -1523,7 +1553,7 @@ async fn test_mkv_vidara_unavailable_and_single_post_no_reupload_after_payload()
                                 {{"providerSlug":"vidara","status":"provider_unavailable","errorCode":"PROVIDER_UNAVAILABLE"}},
                                 {{"providerSlug":"streamorigin","status":"succeeded","mirrorUrl":"https://embedorigin.cc/e/SO_OK"}},
                                 {{"providerSlug":"byse-sx","status":"succeeded","mirrorUrl":"https://byse.sx/d/BYSE_OK"}},
-                                {{"providerSlug":"uqload","status":"succeeded","mirrorUrl":"https://uqload.vc/UQ_OK.html"}},
+                                {{"providerSlug":"earnvids","status":"succeeded","mirrorUrl":"https://morencius.com/file/EV_OK"}},
                                 {{"providerSlug":"google-drive","status":"succeeded","mirrorUrl":"https://drive.google.com/file/d/1MuxMkvOkId/view"}},
                                 {{"providerSlug":"mirroredto","status":"succeeded","mirrorUrl":"{}/files/MIRFAIL/ep.mkv_links"}},
                                 {{"providerSlug":"freedl","status":"queued"}}
@@ -1594,7 +1624,8 @@ async fn test_mkv_vidara_unavailable_and_single_post_no_reupload_after_payload()
     assert_eq!(res.manifest.streaming_servers.len(), 3);
     assert_eq!(res.manifest.streaming_servers[0].provider, "byse");
     assert_eq!(res.manifest.streaming_servers[1].provider, "streamorigin");
-    assert_eq!(res.manifest.streaming_servers[2].provider, "uqload");
+    assert_eq!(res.manifest.streaming_servers[2].provider, "earnvids");
+    assert_eq!(res.manifest.streaming_servers[2].url, "https://morencius.com/embed/EV_OK");
 
     // Verify single-POST direct upload (>1 MiB) does NOT re-upload from 0% when server errors after 100% sent
     let mut direct_settings = UploadSettings::default();
@@ -1622,6 +1653,261 @@ async fn test_mkv_vidara_unavailable_and_single_post_no_reupload_after_payload()
         1,
         "Must NOT re-upload 100%-sent direct upload multiple times"
     );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_dynamic_mux_backup_keys_interactive_failover_add_and_mirrored_validation() {
+    let guard = TempDirGuard::new("jinwoo_mux_dynamic_keys");
+    let cfg_path = guard.0.join("config.json");
+    let ep_path = guard.0.join("JinwooStream_DYN_01_1080p_DubJP_MultiSub.mkv");
+    std::fs::write(&ep_path, b"dynamic-mux-key-19b").unwrap();
+    let ep_size = ep_path.metadata().unwrap().len();
+
+    // 1. Verify dynamic key discovery preserves primary -> backup -> natural sorted extras (excluding ApiBase)
+    let mut cfg_disc = AppConfig::default();
+    cfg_disc.set_key("MirrorUploadX", "mux_key_1");
+    cfg_disc.set_key("MirrorUploadXApiBase", "https://api.mirroruploadx.com");
+    cfg_disc.set_key("MirrorUploadXBackup", "mux_key_2");
+    cfg_disc.set_key("MirrorUploaderXBackup_10", "mux_key_10");
+    cfg_disc.set_key("MirrorUploaderXBackup_3", "mux_key_3");
+    cfg_disc.set_key("MirrorUploadXBackup_2", "mux_key_2b");
+    cfg_disc.set_key("FilePress", "fp_not_mux");
+    let entries = derive_mux_key_entries(&cfg_disc);
+    let ordered: Vec<(&str, &str, bool)> = entries
+        .iter()
+        .map(|e| (e.name.as_str(), e.api_key.as_str(), e.is_backup))
+        .collect();
+    assert_eq!(
+        ordered,
+        vec![
+            ("MirrorUploadX", "mux_key_1", false),
+            ("MirrorUploadXBackup", "mux_key_2", true),
+            ("MirrorUploadXBackup_2", "mux_key_2b", true),
+            ("MirrorUploaderXBackup_3", "mux_key_3", true),
+            ("MirrorUploaderXBackup_10", "mux_key_10", true),
+        ]
+    );
+
+    // 2. Mock server: mux_key_1 & mux_key_2 hit 409 QUOTA_EXCEEDED; mux_new_key_3 succeeds
+    let seen_keys: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_keys_srv = Arc::clone(&seen_keys);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{}", addr);
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let sk = Arc::clone(&seen_keys_srv);
+            tokio::spawn(async move {
+                let (first_line, headers, body) = read_http_request(&mut stream).await;
+                let key_hdr = headers
+                    .lines()
+                    .find_map(|l| {
+                        let low = l.to_ascii_lowercase();
+                        low.strip_prefix("x-api-key:").map(|v| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let resp = if first_line.starts_with("POST /api/v1/upload-sessions")
+                    && !first_line.contains("/chunks")
+                    && !first_line.contains("/complete")
+                {
+                    sk.lock().unwrap().push(key_hdr.clone());
+                    if key_hdr == "mux_key_1" || key_hdr == "mux_key_2" {
+                        http_json(
+                            "409 Conflict",
+                            r#"{"success":false,"error":{"code":"QUOTA_EXCEEDED","message":"Daily limit reached","retryable":false}}"#,
+                        )
+                    } else if key_hdr == "mux_new_key_3" {
+                        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        let sz = v["sizeBytes"].as_u64().unwrap_or(0);
+                        http_json(
+                            "201 Created",
+                            &format!(
+                                r#"{{"success":true,"data":{{"sessionId":"sess_dyn3","chunkSize":1024,"uploadedBytes":0,"declaredSize":{},"status":"uploading"}}}}"#,
+                                sz
+                            ),
+                        )
+                    } else {
+                        http_json(
+                            "401 Unauthorized",
+                            r#"{"success":false,"error":{"code":"INVALID_API_KEY","message":"bad key","retryable":false}}"#,
+                        )
+                    }
+                } else if first_line.starts_with("PATCH /api/v1/upload-sessions/sess_dyn3/chunks") {
+                    http_json(
+                        "200 OK",
+                        r#"{"success":true,"data":{"sessionId":"sess_dyn3","uploadedBytes":19,"status":"uploading"}}"#,
+                    )
+                } else if first_line.starts_with("POST /api/v1/upload-sessions/sess_dyn3/complete") {
+                    http_json(
+                        "200 OK",
+                        r#"{"success":true,"data":{"fileId":"f_dyn3","status":"completed","distribution":{"started":true,"uploadJobId":"job_dyn3","shareSlug":"DYN3"}}}"#,
+                    )
+                } else if first_line.starts_with("GET /api/v1/mirror-tasks/job_dyn3") {
+                    http_json(
+                        "200 OK",
+                        r#"{"success":true,"data":{"uploadJobId":"job_dyn3","status":"completed","terminal":true,"shareUrl":"https://mirroruploadx.com/f/DYN3","tasks":[
+                            {"providerSlug":"vidara","status":"succeeded","mirrorUrl":"https://vidara.so/e/DYNVID"},
+                            {"providerSlug":"streamorigin","status":"succeeded","mirrorUrl":"https://embedorigin.cc/e/DYNSO"},
+                            {"providerSlug":"earnvids","status":"succeeded","mirrorUrl":"https://morencius.com/file/DYNEV"},
+                            {"providerSlug":"google-drive","status":"succeeded","mirrorUrl":"https://drive.google.com/file/d/1DynDriveId/view"}
+                        ]}}"#,
+                    )
+                } else {
+                    http_json("404 Not Found", r#"{}"#)
+                };
+                let _ = stream.write_all(&resp).await;
+            });
+        }
+    });
+
+    // Save initial config.json with MirrorUploadX + MirrorUploadXBackup
+    let mut cfg = AppConfig::default();
+    cfg.upload_settings.force_ipv4 = false;
+    cfg.upload_settings.mux_poll_interval_secs = 1;
+    cfg.upload_settings.mux_poll_timeout_secs = 10;
+    cfg.set_key("MirrorUploadX", "mux_key_1");
+    cfg.set_key("MirrorUploadXBackup", "mux_key_2");
+    cfg.set_key("MirrorUploadXApiBase", &base);
+    cfg.save_to(&cfg_path).unwrap();
+    let mut cfg = AppConfig::load_from(&cfg_path).unwrap();
+
+    let clients = HttpClients::new_no_proxy(&cfg.upload_settings).unwrap();
+    let mp = MultiProgress::new();
+    let mut skip_prompt = false;
+    let prompt_calls = Arc::new(AtomicUsize::new(0));
+    let prompt_calls_cb = Arc::clone(&prompt_calls);
+
+    // Case A: User adds MirrorUploaderXBackup_3 + mux_new_key_3 on failover -> saves to config.json & succeeds!
+    let res = attempt_mux_upload_with_failover_prompt(
+        &clients,
+        &mut cfg,
+        &mp,
+        &ep_path,
+        "JinwooStream_DYN_01_1080p_DubJP_MultiSub.mkv",
+        ep_size,
+        "MKV",
+        MuxRole::Mkv,
+        true,
+        &mut skip_prompt,
+        |_fname, tried_names, err, _sz| {
+            prompt_calls_cb.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(tried_names, &["MirrorUploadX", "MirrorUploadXBackup"], "unexpected err: {}", err);
+            MuxFailoverPromptDecision::AddAccount {
+                provider_name: "MirrorUploaderXBackup_3".to_string(),
+                api_key: "mux_new_key_3".to_string(),
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.share_url, "https://mirroruploadx.com/f/DYN3");
+    assert_eq!(prompt_calls.load(Ordering::SeqCst), 1);
+    assert!(!skip_prompt);
+    assert_eq!(
+        seen_keys.lock().unwrap().clone(),
+        vec![
+            "mux_key_1".to_string(),
+            "mux_key_2".to_string(),
+            "mux_new_key_3".to_string()
+        ]
+    );
+
+    // Reload config.json from disk and verify MirrorUploaderXBackup_3 persisted
+    let reloaded = AppConfig::load_from(&cfg_path).unwrap();
+    assert_eq!(
+        reloaded.get_key("MirrorUploaderXBackup_3").as_deref(),
+        Some("mux_new_key_3")
+    );
+
+    // Case B: External edit to config.json mid-queue is detected automatically by sync_mux_keys_from_path
+    let mut disk_edit = reloaded.clone();
+    disk_edit.save_api_key(&cfg_path, "MirrorUploaderXBackup_4", "mux_disk_4").unwrap();
+    let synced = cfg.sync_mux_keys_from_disk();
+    assert_eq!(synced, vec!["MirrorUploaderXBackup_4".to_string()]);
+    assert_eq!(cfg.get_key("MirrorUploaderXBackup_4").as_deref(), Some("mux_disk_4"));
+
+    // Case C: Non-interactive mode (`allow_interactive_fallback = false`) never calls prompt handler
+    cfg.remove_key("MirrorUploaderXBackup_3");
+    cfg.remove_key("MirrorUploaderXBackup_4");
+    let non_interactive_calls = Arc::new(AtomicUsize::new(0));
+    let ni_cb = Arc::clone(&non_interactive_calls);
+    let err_ni = attempt_mux_upload_with_failover_prompt(
+        &clients,
+        &mut cfg,
+        &mp,
+        &ep_path,
+        "JinwooStream_DYN_01_1080p_DubJP_MultiSub.mkv",
+        ep_size,
+        "MKV",
+        MuxRole::Mkv,
+        false,
+        &mut skip_prompt,
+        |_, _, _, _| {
+            ni_cb.fetch_add(1, Ordering::SeqCst);
+            MuxFailoverPromptDecision::FallbackToMirrored
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(is_mux_failover_error(&err_ni));
+    assert_eq!(non_interactive_calls.load(Ordering::SeqCst), 0);
+
+    // Case D: Interactive fallback confirmed (`FallbackToMirrored`) marks skip_mux_prompt and preserves exact notice
+    assert_eq!(
+        MIRRORED_FALLBACK_NOTICE,
+        "Sistem akan melanjutkan proses upload ke provider Mirrored.to! Pastikan setup Host Favorit Anda di Mirrored.to sudah benar!"
+    );
+    assert_eq!(MUX_CONNECTIONS_URL, "https://mirroruploadx.com/id/connections");
+    assert_eq!(MUX_MONETIZATION_URL, "https://mirroruploadx.com/id/monetization");
+    let setup_guide = format_mux_account_setup_guide();
+    for expected_token in [
+        MUX_CONNECTIONS_URL,
+        MUX_MONETIZATION_URL,
+        "Byse",
+        "Vidara",
+        "Stream Origin",
+        "EarnVids",
+        "Voe.sx",
+        "Google Drive",
+        "FreeDL",
+        "Pixeldrain",
+        "UploadG",
+        "ZincDrive",
+        "Mirrored.to",
+        "OdinFile",
+        "Dropcube",
+        "Ouo.io",
+    ] {
+        assert!(
+            setup_guide.contains(expected_token),
+            "setup guide missing required token '{}':\n{}",
+            expected_token,
+            setup_guide
+        );
+    }
+    let err_fb = attempt_mux_upload_with_failover_prompt(
+        &clients,
+        &mut cfg,
+        &mp,
+        &ep_path,
+        "JinwooStream_DYN_01_1080p_DubJP_MultiSub.mkv",
+        ep_size,
+        "MKV",
+        MuxRole::Mkv,
+        true,
+        &mut skip_prompt,
+        |_, _, _, _| MuxFailoverPromptDecision::FallbackToMirrored,
+    )
+    .await
+    .unwrap_err();
+    assert!(is_mux_failover_error(&err_fb));
+    assert!(skip_prompt);
 
     srv.abort();
 }

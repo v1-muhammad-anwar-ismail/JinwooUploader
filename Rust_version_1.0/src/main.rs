@@ -97,7 +97,7 @@ async fn run_cli() -> anyhow::Result<()> {
         );
         println!(
             "{}",
-            style("   JINWOO UPLOADER v2.0.3  •  RUST EDITION")
+            style("   JINWOO UPLOADER v2.0.4  •  RUST EDITION")
                 .cyan()
                 .bold()
         );
@@ -907,16 +907,23 @@ fn handle_config_menu(cfg: &mut AppConfig) -> anyhow::Result<()> {
         match sel {
             0 => {
                 let name: String = Input::new()
-                    .with_prompt("Nama Key (contoh: MirrorUploadX, MirrorUploadXBackup, Ouo.io, Mirrored.to, Byse, Vidara, Voe, FilePress, GoogleDrive, Hydrax)")
+                    .with_prompt("Nama Key (contoh: MirrorUploadX, MirrorUploadXBackup, MirrorUploaderXBackup_3, Ouo.io, Mirrored.to, Byse, Vidara, Voe, FilePress, GoogleDrive, Hydrax)")
                     .interact_text()?;
+                let clean_name = name.trim();
+                if AppConfig::is_mux_account_entry(clean_name, "mux_check") {
+                    jinwoo_uploader::orchestrator::print_mux_account_setup_guide();
+                    println!();
+                }
                 let val: String = Input::new()
                     .with_prompt("Nilai API Key / Path")
                     .interact_text()?;
-                cfg.set_key(name.trim(), val.trim());
-                cfg.save_to(Path::new(CONFIG_FILE))?;
+                let save_path = cfg
+                    .active_config_path()
+                    .unwrap_or_else(|| Path::new(CONFIG_FILE).to_path_buf());
+                cfg.save_api_key(&save_path, clean_name, val.trim())?;
                 println!(
                     "{}",
-                    style("✓ Konfigurasi tersimpan ke config.json").green()
+                    style(format!("✓ Konfigurasi tersimpan ke {}", save_path.display())).green()
                 );
             }
             1 => {
@@ -985,7 +992,10 @@ fn handle_config_menu(cfg: &mut AppConfig) -> anyhow::Result<()> {
                     .items(&keys)
                     .interact()?;
                 cfg.remove_key(&keys[idx]);
-                cfg.save_to(Path::new(CONFIG_FILE))?;
+                let save_path = cfg
+                    .active_config_path()
+                    .unwrap_or_else(|| Path::new(CONFIG_FILE).to_path_buf());
+                cfg.save_to(&save_path)?;
                 println!("{}", style("✓ Key dihapus.").green());
             }
             _ => break,

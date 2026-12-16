@@ -1,4 +1,4 @@
-# JinwooUploader (Rust Edition v2.0.3)
+# JinwooUploader (Rust Edition v2.0.4)
 
 CLI uploader lintas platform (**Windows & Linux**) untuk workflow **Episode (`.mkv` -> `.mp4`)** dan **Batch (`.rar`/`.zip`/arsip, `MKV` -> `MP4`)** secara otomatis dengan sistem failover multi-host dan output manifest `.json` siap pakai untuk **JinwooStream**.
 
@@ -8,10 +8,10 @@ CLI uploader lintas platform (**Windows & Linux**) untuk workflow **Episode (`.m
   - Mendukung upload stabil berbasis chunk + resume otomatis jika koneksi putus.
   - Menampilkan status distribusi tiap host secara *real-time* di CLI.
   - Otomatis menyertakan `mirroredto` (`Mirrored.to`) untuk file `<= 1 GiB` sebagai rescue `Vidara` bila `MirrorUploadX` gagal di host tersebut.
-  - Rotasi key otomatis (`MirrorUploadX` -> `MirrorUploadXBackup`) dan **Failover Otomatis ke `Mirrored.to` (Mode 3 Server)** bila `MirrorUploadX` gangguan atau kuota harian habis.
+  - Rotasi key otomatis (`MirrorUploadX` -> `MirrorUploadXBackup` -> akun dinamis seperti `MirrorUploaderXBackup_3`), prompt tambah akun baru + checklist setup Koneksi/Ouo.io saat kuota habis (Mode Manual), serta **konfirmasi failover ke `Mirrored.to` (Mode 3 Server)**.
 - **Routing Streaming 6 Server (Mode Normal `MirrorUploadX`):**
-  - **MP4:** Server 1 (`byse -> vidara -> streamorigin -> uqload -> earnvids -> voe -> gdplayer`), Server 2 (deduplikasi), Server 3 (`abyss` / Hydrax via Google Drive).
-  - **MKV:** Server 4 (`vidara -> byse -> streamorigin -> uqload -> earnvids -> voe -> gdplayer`), Server 5 (`streamorigin -> byse -> vidara -> ...`), Server 6 (`byse -> vidara -> streamorigin -> ...`).
+  - **MP4:** Server 1 (`byse -> vidara -> streamorigin -> earnvids -> voe -> gdplayer`), Server 2 (deduplikasi), Server 3 (`abyss` / Hydrax via Google Drive).
+  - **MKV:** Server 4 (`vidara -> byse -> streamorigin -> earnvids -> voe -> gdplayer`), Server 5 (`streamorigin -> byse -> vidara -> earnvids -> voe -> gdplayer`), Server 6 (`byse -> vidara -> streamorigin -> earnvids -> voe -> gdplayer`).
 - **Preset Download Terurut:** `Mirror` (`MirrorUploadX` / `Mirrored.to`) -> `Acefile` -> `FilePress` -> `GDShare` (dengan opsi pemendek `Ouo.io`).
 - **Dukungan Lintas Platform (Windows 10/11 & Linux Native):**
   - **Dialog File/Folder/Save As:** Win32 native di Windows; `zenity` / `kdialog` / `yad` di desktop Linux (X11 & Wayland) dengan fallback input manual / drag-and-drop (`"..."`, `'\''`, `\ `, URI `file://`).

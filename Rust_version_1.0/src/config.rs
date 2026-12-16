@@ -205,9 +205,40 @@ pub struct AppConfig {
     pub loaded_config_path: Option<PathBuf>,
     #[serde(skip)]
     pub last_synced_web_sessions: WebSessions,
+    #[serde(skip)]
+    pub last_synced_mux_keys: HashMap<String, String>,
 }
 
 impl AppConfig {
+    /// Returns `true` if `(key_name, value)` represents a MirrorUploadX API account entry
+    /// (excluding URL/endpoint configuration keys like `MirrorUploadXApiBase`).
+    pub fn is_mux_account_entry(name: &str, value: &str) -> bool {
+        let low = name.trim().to_ascii_lowercase();
+        let trimmed_val = value.trim();
+        if low.is_empty()
+            || trimmed_val.is_empty()
+            || low.ends_with("apibase")
+            || low.ends_with("baseurl")
+            || low.ends_with("endpoint")
+            || low.ends_with("url")
+        {
+            return false;
+        }
+        low == "mirroruploadx"
+            || low.starts_with("mirroruploadx")
+            || low.starts_with("mirroruploaderx")
+            || low.starts_with("mux")
+            || trimmed_val.starts_with("mux_")
+    }
+
+    pub fn collect_mux_api_keys_map(&self) -> HashMap<String, String> {
+        self.api_keys
+            .iter()
+            .filter(|(k, v)| Self::is_mux_account_entry(k, v))
+            .map(|(k, v)| (k.clone(), v.trim().to_string()))
+            .collect()
+    }
+
     /// Load `config.json`, seamlessly supporting both the new structured format
     /// and the legacy flat `{ "Provider": "Key" }` format from `Go_version_1.0`.
     pub fn load_from(path: &Path) -> anyhow::Result<Self> {
@@ -228,6 +259,7 @@ impl AppConfig {
                 let mut cfg: AppConfig = serde_json::from_value(val)?;
                 cfg.loaded_config_path = Some(path.to_path_buf());
                 cfg.last_synced_web_sessions = cfg.web_sessions.clone();
+                cfg.last_synced_mux_keys = cfg.collect_mux_api_keys_map();
                 return Ok(cfg);
             }
             // Legacy flat Go_version_1.0 format
@@ -238,6 +270,7 @@ impl AppConfig {
                     cfg.api_keys.insert(k.clone(), s.to_string());
                 }
             }
+            cfg.last_synced_mux_keys = cfg.collect_mux_api_keys_map();
             return Ok(cfg);
         }
 
@@ -338,6 +371,43 @@ impl AppConfig {
 
     pub fn sync_acefile_cookie_from_path(&mut self, path: &Path) -> bool {
         self.sync_web_session_from_path(path, WebSessionField::Acefile)
+    }
+
+    pub fn save_api_key(&mut self, path: &Path, name: &str, value: &str) -> anyhow::Result<()> {
+        let clean_name = name.trim();
+        let clean_val = value.trim();
+        self.set_key(clean_name, clean_val);
+        self.save_to(path)?;
+        self.loaded_config_path = Some(path.to_path_buf());
+        self.last_synced_mux_keys = self.collect_mux_api_keys_map();
+        Ok(())
+    }
+
+    pub fn sync_mux_keys_from_disk(&mut self) -> Vec<String> {
+        match self.active_config_path() {
+            Some(p) => self.sync_mux_keys_from_path(&p),
+            None => Vec::new(),
+        }
+    }
+
+    /// Reloads any newly added or updated MirrorUploadX API keys from `path`
+    /// when `config.json` is edited externally mid-queue.
+    pub fn sync_mux_keys_from_path(&mut self, path: &Path) -> Vec<String> {
+        let Ok(disk) = Self::load_from(path) else {
+            return Vec::new();
+        };
+        let disk_mux = disk.collect_mux_api_keys_map();
+        let mut updated_names = Vec::new();
+        for (k, v) in &disk_mux {
+            let prev = self.last_synced_mux_keys.get(k).map(String::as_str);
+            let mem = self.get_key(k);
+            if prev != Some(v.as_str()) && mem.as_deref() != Some(v.as_str()) {
+                self.set_key(k, v);
+                self.last_synced_mux_keys.insert(k.clone(), v.clone());
+                updated_names.push(k.clone());
+            }
+        }
+        updated_names
     }
 
     pub fn get_key(&self, name: &str) -> Option<String> {
