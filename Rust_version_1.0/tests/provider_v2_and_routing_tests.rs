@@ -1,25 +1,28 @@
 use indicatif::MultiProgress;
 use jinwoo_uploader::config::{AppConfig, EmbedDomains, UploadSettings};
 use jinwoo_uploader::core::http::HttpClients;
+use jinwoo_uploader::history::{HISTORY_FILE, save_record};
 use jinwoo_uploader::manifest::{DownloadGroupEntry, DownloadLinkItem, EpisodeManifest};
 use jinwoo_uploader::orchestrator::{
     DriveCopyLinkOptions, DriveCopyProvider, EpisodeJobInput, LEGACY_S1_CHAIN, LEGACY_S2_CHAIN,
-    MIRRORED_FALLBACK_NOTICE, MUX_CONNECTIONS_URL, MUX_MONETIZATION_URL, MuxFailoverPromptDecision,
+    MIRRORED_FALLBACK_NOTICE, MUX_CONNECTIONS_URL, MUX_DASHBOARD_URL, MUX_MONETIZATION_URL,
+    MuxDashboardDuplicateCase, MuxDashboardDuplicateDecision, MuxFailoverPromptDecision,
     PendingDriveCopyItem, SERVER_1_MUX_CHAIN, SERVER_2_MUX_CHAIN, SERVER_4_MUX_CHAIN,
     SERVER_5_MUX_CHAIN, SERVER_6_MUX_CHAIN, attempt_mux_upload_with_failover_prompt,
     convert_pending_drive_copies_for_manifest_with_history, format_mux_account_setup_guide,
-    parse_media_meta_with_folder_context, resolve_all_drive_copy_links, resolve_server_1,
+    inspect_mux_dashboard_for_job, parse_media_meta_with_folder_context,
+    resolve_all_drive_copy_links, resolve_mux_dashboard_reuse_plan_with_prompt, resolve_server_1,
     resolve_server_2, resolve_server_with_chain, run_episode_workflow_interactive_with_clients,
-    sort_download_links,
+    run_episode_workflow_interactive_with_reuse, sort_download_links,
 };
 use jinwoo_uploader::providers::filepress::add_file_only;
 use jinwoo_uploader::providers::gdplayer::remote_from_gdrive_with_base as gdplayer_remote_with_base;
 use jinwoo_uploader::providers::gdshare::remote_from_gdrive_with_base;
 use jinwoo_uploader::providers::mirrored::{MirrorHostEntry, MirrorHostStatus};
 use jinwoo_uploader::providers::mirroruploadx::{
-    MuxRole, derive_mux_key_entries, format_video_embed_url, is_mux_failover_error,
-    provider_slugs_for_account, provider_slugs_for_role, upload_and_mirror,
-    upload_and_mirror_with_base,
+    MuxDashboardFile, MuxDashboardTopEntry, MuxRole, derive_mux_key_entries,
+    format_video_embed_url, is_mux_failover_error, provider_slugs_for_account,
+    provider_slugs_for_role, upload_and_mirror, upload_and_mirror_with_base,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1908,6 +1911,467 @@ async fn test_dynamic_mux_backup_keys_interactive_failover_add_and_mirrored_vali
     .unwrap_err();
     assert!(is_mux_failover_error(&err_fb));
     assert!(skip_prompt);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_mux_chunk_502_retry_parallel_lanes_and_backup_failover() {
+    let guard = TempDirGuard::new("jinwoo_mux_502_parallel_backup");
+    let file_path = guard.0.join("JinwooStream_RETRY502_01_1080p_DubJP_SubID.mp4");
+    std::fs::write(&file_path, b"AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHH").unwrap(); // 32 bytes -> 4 chunks x 8 bytes
+    let fsize = file_path.metadata().unwrap().len();
+
+    let chunk16_hits = Arc::new(AtomicUsize::new(0));
+    let seen_offsets: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let backup_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tried_hdr_keys: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let c16_s = Arc::clone(&chunk16_hits);
+    let off_s = Arc::clone(&seen_offsets);
+    let bm_s = Arc::clone(&backup_mode);
+    let thk_s = Arc::clone(&tried_hdr_keys);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{}", addr);
+
+    let srv = tokio::spawn(async move {
+        let confirmed_chunks: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let c16 = Arc::clone(&c16_s);
+            let offs = Arc::clone(&off_s);
+            let bm = Arc::clone(&bm_s);
+            let thk = Arc::clone(&thk_s);
+            let conf = Arc::clone(&confirmed_chunks);
+            tokio::spawn(async move {
+                let (first_line, headers, _body) = read_http_request(&mut stream).await;
+                let key_hdr = headers
+                    .lines()
+                    .find_map(|l| {
+                        let low = l.to_ascii_lowercase();
+                        low.strip_prefix("x-api-key:").map(|v| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+
+                let resp = if first_line.starts_with("POST /api/v1/upload-sessions")
+                    && !first_line.contains("/chunks")
+                    && !first_line.contains("/complete")
+                {
+                    thk.lock().unwrap().push(key_hdr.clone());
+                    conf.lock().unwrap().clear();
+                    if bm.load(Ordering::SeqCst) && key_hdr == "mux_p_key" {
+                        http_json(
+                            "502 Bad Gateway",
+                            r#"{"success":false,"error":{"code":"HTTP_502","message":"Bad Gateway","retryable":true}}"#,
+                        )
+                    } else {
+                        http_json(
+                            "201 Created",
+                            r#"{"success":true,"data":{"sessionId":"s_par502","chunkSize":8,"uploadedBytes":0,"declaredSize":32,"maxChunksAhead":4,"receivedAhead":[],"status":"uploading"}}"#,
+                        )
+                    }
+                } else if first_line.starts_with("PATCH /api/v1/upload-sessions/s_par502/chunks") {
+                    let off: u64 = headers
+                        .lines()
+                        .find_map(|l| {
+                            let low = l.to_ascii_lowercase();
+                            low.strip_prefix("upload-offset:").and_then(|v| v.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    offs.lock().unwrap().push(off);
+                    // Simulate a transient Cloudflare 502 Bad Gateway at chunk offset 16 on attempt 1!
+                    if off == 16 && c16.fetch_add(1, Ordering::SeqCst) == 0 {
+                        format!(
+                            "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: 17\r\n\r\n<html>502</html>"
+                        )
+                        .into_bytes()
+                    } else {
+                        let mut guard = conf.lock().unwrap();
+                        guard.insert(off);
+                        let mut contiguous = 0u64;
+                        while guard.contains(&contiguous) && contiguous < 32 {
+                            contiguous += 8;
+                        }
+                        let ahead: Vec<u64> = guard.iter().copied().filter(|&o| o >= contiguous).collect();
+                        let ahead_json = serde_json::to_string(&ahead).unwrap();
+                        http_json(
+                            "200 OK",
+                            &format!(
+                                r#"{{"success":true,"data":{{"sessionId":"s_par502","uploadedBytes":{},"maxChunksAhead":4,"receivedAhead":{},"status":"uploading"}}}}"#,
+                                contiguous, ahead_json
+                            ),
+                        )
+                    }
+                } else if first_line.starts_with("GET /api/v1/upload-sessions/s_par502") {
+                    let guard = conf.lock().unwrap();
+                    let mut contiguous = 0u64;
+                    while guard.contains(&contiguous) && contiguous < 32 {
+                        contiguous += 8;
+                    }
+                    let ahead: Vec<u64> = guard.iter().copied().filter(|&o| o >= contiguous).collect();
+                    let ahead_json = serde_json::to_string(&ahead).unwrap();
+                    http_json(
+                        "200 OK",
+                        &format!(
+                            r#"{{"success":true,"data":{{"sessionId":"s_par502","chunkSize":8,"uploadedBytes":{},"declaredSize":32,"maxChunksAhead":4,"receivedAhead":{},"status":"in_progress"}}}}"#,
+                            contiguous, ahead_json
+                        ),
+                    )
+                } else if first_line.starts_with("POST /api/v1/upload-sessions/s_par502/complete") {
+                    http_json(
+                        "200 OK",
+                        r#"{"success":true,"data":{"fileId":"f_par502","status":"completed","distribution":{"started":true,"uploadJobId":"j_par502","shareSlug":"PAR502"}}}"#,
+                    )
+                } else if first_line.starts_with("GET /api/v1/mirror-tasks/j_par502") {
+                    http_json(
+                        "200 OK",
+                        r#"{"success":true,"data":{"uploadJobId":"j_par502","status":"completed","terminal":true,"shareUrl":"https://mirroruploadx.com/f/PAR502","tasks":[
+                            {"providerSlug":"vidara","status":"succeeded","mirrorUrl":"https://vidara.so/e/VIDP"},
+                            {"providerSlug":"streamorigin","status":"succeeded","mirrorUrl":"https://embedorigin.cc/e/SOP"},
+                            {"providerSlug":"voe-sx","status":"succeeded","mirrorUrl":"https://voe.sx/VOEP"},
+                            {"providerSlug":"google-drive","status":"succeeded","mirrorUrl":"https://drive.google.com/file/d/1ParId/view"}
+                        ]}}"#,
+                    )
+                } else {
+                    http_json("404 Not Found", r#"{}"#)
+                };
+                let _ = stream.write_all(&resp).await;
+            });
+        }
+    });
+
+    // Part A: Transient 502 on chunk offset 16 recovers cleanly via retry without failing over!
+    let mut cfg = AppConfig::default();
+    cfg.upload_settings.force_ipv4 = false;
+    cfg.upload_settings.mux_poll_interval_secs = 1;
+    cfg.upload_settings.mux_poll_timeout_secs = 10;
+    cfg.set_key("MirrorUploadX", "mux_p_key");
+    cfg.set_key("MirrorUploadXBackup", "mux_b_key");
+    cfg.set_key("MirrorUploadXApiBase", &base);
+
+    let clients = HttpClients::new_no_proxy(&cfg.upload_settings).unwrap();
+    let res_ok = upload_and_mirror(&clients, &cfg, &file_path, "ep.mp4", fsize, MuxRole::Mp4, None)
+        .await
+        .unwrap();
+    assert_eq!(res_ok.share_url, "https://mirroruploadx.com/f/PAR502");
+    assert!(chunk16_hits.load(Ordering::SeqCst) >= 2, "offset 16 must have retried after HTTP 502");
+    let offs = seen_offsets.lock().unwrap().clone();
+    for expected in [0u64, 8, 16, 24] {
+        assert!(offs.contains(&expected), "missing chunk offset {}", expected);
+    }
+
+    // Part B: If Primary keeps returning 502 after retries, automatically rotate to MirrorUploadXBackup!
+    tried_hdr_keys.lock().unwrap().clear();
+    backup_mode.store(true, Ordering::SeqCst);
+    let res_b = upload_and_mirror(&clients, &cfg, &file_path, "ep_b.mp4", fsize, MuxRole::Mp4, None)
+        .await
+        .unwrap();
+    assert_eq!(res_b.share_url, "https://mirroruploadx.com/f/PAR502");
+    assert_eq!(res_b.api_key, "mux_b_key");
+    let keys_tried = tried_hdr_keys.lock().unwrap().clone();
+    assert!(keys_tried.contains(&"mux_p_key".to_string()));
+    assert!(keys_tried.contains(&"mux_b_key".to_string()));
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_mux_dashboard_top2_duplicate_detection_and_partial_reuse() {
+    let guard = TempDirGuard::new("jinwoo_mux_dash_top2");
+    let hist_path = guard.0.join(HISTORY_FILE);
+    let mkv_path = guard.0.join("JinwooStream_HUOWANG_04_1080p_DubCH_SubIDEN.mkv");
+    let mp4_path = guard.0.join("JinwooStream_HUOWANG_04_1080p_DubCH_SubID.mp4");
+    std::fs::write(&mkv_path, b"huowang04-mkv-16b").unwrap();
+    std::fs::write(&mp4_path, b"huowang04-mp4-16b").unwrap();
+
+    let mk_top = |id: &str, name: &str, slug: &str, created: &str| MuxDashboardTopEntry {
+        account_name: "MirrorUploadX".to_string(),
+        api_key: "mux_dash_key".to_string(),
+        file: MuxDashboardFile {
+            id: id.to_string(),
+            name: name.to_string(),
+            size_bytes: 854_561_039,
+            mime_type: String::new(),
+            created_at: created.to_string(),
+            job_status: "completed".to_string(),
+            share_slug: Some(slug.to_string()),
+            mirror_count: 10,
+            mirror_total: 10,
+        },
+    };
+
+    // 1. Pure detection check: Case A (2 top files with same name -> BothTopSameTitle)
+    let top_same = vec![
+        mk_top("id_mp4", "JinwooStream_HUOWANG_04_1080p_DubCH_SubID.mp4", "slug_mp4", "2026-12-16T15:25:00Z"),
+        mk_top("id_mkv", "JinwooStream_HUOWANG_04_1080p_DubCH_SubIDEN.mkv", "slug_mkv", "2026-12-16T15:17:00Z"),
+    ];
+    match inspect_mux_dashboard_for_job(&top_same, "JinwooStream_HUOWANG_04", true, true) {
+        Some(MuxDashboardDuplicateCase::BothTopSameTitle { title, .. }) => {
+            assert_eq!(title, "JinwooStream_HUOWANG_04");
+        }
+        other => panic!("Expected BothTopSameTitle, got {:?}", other),
+    }
+
+    // 2. Pure detection check: Case B (top 2 different titles -> check top #1 MKV -> remaining Mp4!)
+    let top_diff = vec![
+        mk_top("id_mkv", "JinwooStream_HUOWANG_04_1080p_DubCH_SubIDEN.mkv", "f5teaksj87ca", "2026-12-16T15:17:00Z"),
+        mk_top("id_prev", "JinwooStream_HUOWANG_03_1080p_DubCH_SubID.mp4", "bkeyk7g8fcyq", "2026-12-16T15:01:00Z"),
+    ];
+    match inspect_mux_dashboard_for_job(&top_diff, "JinwooStream_HUOWANG_04", true, true) {
+        Some(MuxDashboardDuplicateCase::TopOneMatchesTitle {
+            title,
+            top_format,
+            remaining_format,
+            ..
+        }) => {
+            assert_eq!(title, "JinwooStream_HUOWANG_04");
+            assert_eq!(top_format, "Mkv");
+            assert_eq!(remaining_format.as_deref(), Some("Mp4"));
+        }
+        other => panic!("Expected TopOneMatchesTitle(Mkv -> Mp4), got {:?}", other),
+    }
+
+    // Also symmetric check: top #1 Mp4 -> remaining Mkv
+    let top_diff_mp4 = vec![
+        mk_top("id_mp4", "JinwooStream_HUOWANG_04_1080p_DubCH_SubID.mp4", "slug_mp4", "2026-12-16T15:17:00Z"),
+        mk_top("id_prev", "JinwooStream_HUOWANG_03_1080p_DubCH_SubID.mp4", "bkeyk7g8fcyq", "2026-12-16T15:01:00Z"),
+    ];
+    match inspect_mux_dashboard_for_job(&top_diff_mp4, "JinwooStream_HUOWANG_04", true, true) {
+        Some(MuxDashboardDuplicateCase::TopOneMatchesTitle {
+            top_format,
+            remaining_format,
+            ..
+        }) => {
+            assert_eq!(top_format, "Mp4");
+            assert_eq!(remaining_format.as_deref(), Some("Mkv"));
+        }
+        other => panic!("Expected TopOneMatchesTitle(Mp4 -> Mkv), got {:?}", other),
+    }
+
+    // 3. End-to-end test: Pre-populate history for MKV (Acefile/FilePress/GDShare), mock MUX dashboard
+    //    having MKV at top #1, confirm uploading MP4 only -> MKV is 100% reused (0 bytes uploaded!)
+    //    while MP4 uploads normally, producing full 6-server + 2-download-group manifest!
+    assert_eq!(MUX_DASHBOARD_URL, "https://mirroruploadx.com/id/dashboard");
+    save_record(
+        &hist_path,
+        "JinwooStream_HUOWANG_04_1080p_DubCH_SubIDEN.mkv",
+        17,
+        "Acefile",
+        "https://acefile.co/f/112555277/huowang04-mkv",
+        "berhasil",
+        None,
+    )
+    .await
+    .unwrap();
+    save_record(
+        &hist_path,
+        "JinwooStream_HUOWANG_04_1080p_DubCH_SubIDEN.mkv",
+        17,
+        "FilePress",
+        "https://filebee.live/file/huowang04mkv",
+        "berhasil",
+        None,
+    )
+    .await
+    .unwrap();
+    save_record(
+        &hist_path,
+        "JinwooStream_HUOWANG_04_1080p_DubCH_SubIDEN.mkv",
+        17,
+        "GDShare",
+        "https://gdshare.org/file/HUOWANG04MKV",
+        "berhasil",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let uploaded_filenames: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let up_fn_srv = Arc::clone(&uploaded_filenames);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{}", addr);
+    let base_srv = base.clone();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let upf = Arc::clone(&up_fn_srv);
+            let _b = base_srv.clone();
+            tokio::spawn(async move {
+                let (first_line, _headers, body) = read_http_request(&mut stream).await;
+                let resp = if first_line.starts_with("GET /api/v1/files?limit=2") {
+                    http_json(
+                        "200 OK",
+                        r#"{"success":true,"data":{"items":[
+                            {"id":"0da5065d-mkv","name":"JinwooStream_HUOWANG_04_1080p_DubCH_SubIDEN.mkv","sizeBytes":17,"createdAt":"2026-12-16T15:17:41Z","jobStatus":"completed","shareSlug":"f5teaksj87ca"},
+                            {"id":"0f90b026-prev","name":"JinwooStream_HUOWANG_03_1080p_DubCH_SubID.mp4","sizeBytes":934355068,"createdAt":"2026-12-16T15:01:21Z","jobStatus":"completed","shareSlug":"bkeyk7g8fcyq"}
+                        ]}}"#,
+                    )
+                } else if first_line.starts_with("GET /api/v1/files/0da5065d-mkv/mirrors") {
+                    http_json(
+                        "200 OK",
+                        r#"{"success":true,"data":{"fileId":"0da5065d-mkv","jobStatus":"completed","shareSlug":"f5teaksj87ca","mirrors":[
+                            {"providerSlug":"vidara","status":"succeeded","url":"https://vidara.so/v/HW4MKV"},
+                            {"providerSlug":"streamorigin","status":"succeeded","url":"https://embedorigin.cc/e/HW4MKV"},
+                            {"providerSlug":"voe-sx","status":"succeeded","url":"https://voe.sx/HW4VOEMKV"},
+                            {"providerSlug":"google-drive","status":"succeeded","url":"https://drive.google.com/file/d/1Hw4MkvId/view"}
+                        ]}}"#,
+                    )
+                } else if first_line.starts_with("POST /api/v1/upload-sessions")
+                    && !first_line.contains("/chunks")
+                    && !first_line.contains("/complete")
+                {
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let fname = v["filename"].as_str().unwrap_or("").to_string();
+                    let sz = v["sizeBytes"].as_u64().unwrap_or(0);
+                    upf.lock().unwrap().push(fname);
+                    http_json(
+                        "201 Created",
+                        &format!(
+                            r#"{{"success":true,"data":{{"sessionId":"sess_hw4_mp4","chunkSize":1024,"uploadedBytes":0,"declaredSize":{},"status":"uploading"}}}}"#,
+                            sz
+                        ),
+                    )
+                } else if first_line.starts_with("PATCH /api/v1/upload-sessions/sess_hw4_mp4/chunks") {
+                    http_json(
+                        "200 OK",
+                        r#"{"success":true,"data":{"sessionId":"sess_hw4_mp4","uploadedBytes":17,"fileId":"f_hw4_mp4","status":"completed","distribution":{"started":true,"uploadJobId":"j_hw4_mp4","shareSlug":"HW4MP4"}}}"#,
+                    )
+                } else if first_line.starts_with("GET /api/v1/mirror-tasks/j_hw4_mp4") {
+                    http_json(
+                        "200 OK",
+                        r#"{"success":true,"data":{"uploadJobId":"j_hw4_mp4","status":"completed","terminal":true,"shareUrl":"https://mirroruploadx.com/f/HW4MP4","tasks":[
+                            {"providerSlug":"vidara","status":"succeeded","mirrorUrl":"https://vidara.so/v/HW4MP4"},
+                            {"providerSlug":"voe-sx","status":"succeeded","mirrorUrl":"https://voe.sx/HW4VOEMP4"},
+                            {"providerSlug":"google-drive","status":"succeeded","mirrorUrl":"https://drive.google.com/file/d/1Hw4Mp4TestDriveId01/view"}
+                        ]}}"#,
+                    )
+                } else if first_line.starts_with("POST /ace") {
+                    http_json("200 OK", r#"{"error":0,"link":"https://acefile.co/f/hw4mp4/ok"}"#)
+                } else if first_line.starts_with("POST /api/v1/file/add") {
+                    http_json("200 OK", r#"{"status":true,"data":{"_id":"fpHw4","name":"mp4","size":"17"}}"#)
+                } else if first_line.starts_with("POST /api/file") {
+                    http_json("200 OK", r#"{"status":"ok","data":{"slug":"gdHw4","url":"https://gdshare.org/file/gdHw4"}}"#)
+                } else {
+                    http_json("404 Not Found", r#"{}"#)
+                };
+                let _ = stream.write_all(&resp).await;
+            });
+        }
+    });
+
+    let mut cfg = AppConfig::default();
+    cfg.loaded_config_path = Some(guard.0.join("nonexistent_cfg.json"));
+    cfg.upload_settings.force_ipv4 = false;
+    cfg.upload_settings.mux_poll_interval_secs = 1;
+    cfg.upload_settings.mux_poll_timeout_secs = 10;
+    cfg.set_key("MirrorUploadX", "mux_dash_key");
+    cfg.set_key("MirrorUploadXApiBase", &base);
+    cfg.set_key("FilePress", "fp_key");
+    cfg.set_key("FilePressBaseUrl", &base);
+    cfg.set_key("AcefileRemoteEndpoint", &format!("{}/ace", base));
+    cfg.set_key("GDShareBaseUrl", &base);
+    cfg.web_sessions.acefile_cookie = "ps_sess=ACE; ace_csrf=CSRF".to_string();
+
+    let clients = HttpClients::new_no_proxy(&cfg.upload_settings).unwrap();
+
+    // User chooses Yes/Enter -> Reuse MKV from dashboard & upload MP4 only!
+    let plan = resolve_mux_dashboard_reuse_plan_with_prompt(
+        &clients,
+        &cfg,
+        Some(&mkv_path),
+        Some(&mp4_path),
+        None,
+        |case| match case {
+            MuxDashboardDuplicateCase::TopOneMatchesTitle {
+                top_format,
+                remaining_format,
+                ..
+            } => {
+                assert_eq!(top_format, "Mkv");
+                assert_eq!(remaining_format.as_deref(), Some("Mp4"));
+                MuxDashboardDuplicateDecision::UseExistingAndContinue
+            }
+            other => panic!("unexpected case: {:?}", other),
+        },
+    )
+    .await;
+    assert!(!plan.skip_entire_episode);
+    assert!(!plan.upload_mkv);
+    assert!(plan.upload_mp4);
+    assert!(plan.reused_mkv.is_some());
+
+    let res = run_episode_workflow_interactive_with_reuse(
+        &clients,
+        &mut cfg,
+        EpisodeJobInput {
+            title_override: None,
+            mp4_path: Some(mp4_path.clone()),
+            mkv_path: Some(mkv_path.clone()),
+            allow_interactive_fallback: false,
+        },
+        &hist_path,
+        plan,
+    )
+    .await
+    .unwrap();
+
+    // Verify MKV was NOT uploaded to MirrorUploadX, only MP4!
+    assert_eq!(
+        uploaded_filenames.lock().unwrap().clone(),
+        vec!["JinwooStream_HUOWANG_04_1080p_DubCH_SubID.mp4".to_string()]
+    );
+    // Verify manifest contains Servers 1, 2 (from MP4 upload) and Servers 4, 5, 6 (from MKV reuse!)
+    let srv_names: Vec<&str> = res
+        .manifest
+        .streaming_servers
+        .iter()
+        .map(|s| s.server.as_str())
+        .collect();
+    assert_eq!(srv_names, vec!["Server 1", "Server 2", "Server 4", "Server 5", "Server 6"]);
+    assert_eq!(res.manifest.download_links.len(), 2);
+    assert_eq!(res.manifest.download_links[0].format, "Mkv");
+    assert_eq!(
+        res.manifest.download_links[0].links[0].raw_url,
+        format!("{}/f/f5teaksj87ca", base)
+    );
+    let mp4_dl_names: Vec<&str> = res.manifest.download_links[1]
+        .links
+        .iter()
+        .map(|l| l.provider.as_str())
+        .collect();
+    assert_eq!(mp4_dl_names, vec!["Mirror", "Acefile", "FilePress", "GDShare"]);
+
+    // Also verify SkipEpisode & ReuploadAll decisions
+    let plan_reupload = resolve_mux_dashboard_reuse_plan_with_prompt(
+        &clients,
+        &cfg,
+        Some(&mkv_path),
+        Some(&mp4_path),
+        None,
+        |_| MuxDashboardDuplicateDecision::ReuploadAll,
+    )
+    .await;
+    assert!(plan_reupload.upload_mkv && plan_reupload.upload_mp4 && !plan_reupload.skip_entire_episode);
+
+    let plan_skip = resolve_mux_dashboard_reuse_plan_with_prompt(
+        &clients,
+        &cfg,
+        Some(&mkv_path),
+        Some(&mp4_path),
+        None,
+        |_| MuxDashboardDuplicateDecision::SkipEpisode,
+    )
+    .await;
+    assert!(plan_skip.skip_entire_episode);
 
     srv.abort();
 }

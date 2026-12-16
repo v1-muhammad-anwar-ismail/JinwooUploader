@@ -73,12 +73,14 @@ impl HttpClients {
             .connect_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(90))
             .tcp_keepalive(keepalive)
+            .tcp_nodelay(true)
             .cookie_store(true)
             .user_agent(ua);
 
         let mut upload_builder = Client::builder()
             .connect_timeout(Duration::from_secs(30))
             .tcp_keepalive(keepalive)
+            .tcp_nodelay(true)
             .pool_idle_timeout(Duration::from_secs(90))
             .cookie_store(true)
             .user_agent(ua);
@@ -87,6 +89,7 @@ impl HttpClients {
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(25))
             .tcp_keepalive(keepalive)
+            .tcp_nodelay(true)
             .cookie_store(false)
             .user_agent(ua);
 
@@ -201,15 +204,20 @@ pub async fn send_chunk_with_upload_watchdog(
     .await
 }
 
-async fn send_with_upload_watchdog_target(
-    req: RequestBuilder,
+/// Monitors any upload future against a shared `ProgressBar` for both complete stalls
+/// (`stall_timeout`) and sustained low aggregate throughput (`< min_speed_bps` over `low_speed_window`).
+pub async fn run_future_with_upload_watchdog<T, F>(
+    fut: F,
     effective_total: u64,
     progress: Option<&ProgressBar>,
     stall_timeout: Duration,
     min_speed_bps: u64,
     low_speed_window: Duration,
-) -> anyhow::Result<Response> {
-    let mut send_fut = Box::pin(req.send());
+) -> anyhow::Result<T>
+where
+    F: std::future::Future<Output = anyhow::Result<T>>,
+{
+    let mut send_fut = Box::pin(fut);
     let mut last_pos = progress.map(|p| p.position()).unwrap_or(0);
     let mut last_progress_at = tokio::time::Instant::now();
     let mut samples: VecDeque<(tokio::time::Instant, u64)> = VecDeque::new();
@@ -231,7 +239,7 @@ async fn send_with_upload_watchdog_target(
     loop {
         tokio::select! {
             res = &mut send_fut => {
-                return res.map_err(|e| anyhow::anyhow!("HTTP request error: {}", e));
+                return res;
             }
             _ = tick.tick() => {
                 let now = tokio::time::Instant::now();
@@ -277,4 +285,28 @@ async fn send_with_upload_watchdog_target(
             }
         }
     }
+}
+
+async fn send_with_upload_watchdog_target(
+    req: RequestBuilder,
+    effective_total: u64,
+    progress: Option<&ProgressBar>,
+    stall_timeout: Duration,
+    min_speed_bps: u64,
+    low_speed_window: Duration,
+) -> anyhow::Result<Response> {
+    let req_fut = async {
+        req.send()
+            .await
+            .map_err(|e| anyhow::anyhow!("HTTP request error: {}", e))
+    };
+    run_future_with_upload_watchdog(
+        req_fut,
+        effective_total,
+        progress,
+        stall_timeout,
+        min_speed_bps,
+        low_speed_window,
+    )
+    .await
 }

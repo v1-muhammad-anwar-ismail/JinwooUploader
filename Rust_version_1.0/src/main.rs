@@ -15,7 +15,8 @@ use jinwoo_uploader::orchestrator::{
     expand_dragged_video_inputs, expand_folder_any_inputs, expand_folder_video_inputs,
     pair_batch_files, pair_episode_files, preflight_before_auto_queue, print_batch_banner,
     print_episode_banner, prompt_and_save_web_session_cookie,
-    run_batch_group_workflow_interactive, run_episode_workflow_interactive,
+    resolve_mux_dashboard_reuse_plan_cli, run_batch_group_workflow_interactive_with_reuse,
+    run_episode_workflow_interactive_with_reuse,
 };
 use jinwoo_uploader::parser::format_human_size;
 use std::path::{Path, PathBuf};
@@ -97,7 +98,7 @@ async fn run_cli() -> anyhow::Result<()> {
         );
         println!(
             "{}",
-            style("   JINWOO UPLOADER v2.0.4  •  RUST EDITION")
+            style("   JINWOO UPLOADER v2.0.5  •  RUST EDITION")
                 .cyan()
                 .bold()
         );
@@ -352,12 +353,38 @@ async fn handle_episode_menu(cfg: &mut AppConfig) -> anyhow::Result<WhenDoneActi
     let mut last_save_dir: Option<PathBuf> = None;
     let mut ok_count = 0usize;
     let mut pending_records: Vec<PendingSavedRecord> = Vec::new();
+    let queue_clients = HttpClients::new(&cfg.upload_settings)?;
 
     for (idx, job) in jobs.into_iter().enumerate() {
         let ep_no = idx + 1;
         let label = episode_job_label(&job, ep_no);
         print_episode_banner(ep_no, total, &label);
-        let outcome = run_episode_workflow_interactive(cfg, job).await;
+        let reuse_plan = resolve_mux_dashboard_reuse_plan_cli(
+            &queue_clients,
+            cfg,
+            job.mkv_path.as_deref(),
+            job.mp4_path.as_deref(),
+            job.title_override.as_deref(),
+        )
+        .await;
+        if reuse_plan.skip_entire_episode {
+            println!(
+                "  {} Episode {}/{} ({}) dilewati — tidak ada upload dijalankan.",
+                style("⏭").cyan().bold(),
+                ep_no,
+                total,
+                style(&label).cyan()
+            );
+            continue;
+        }
+        let outcome = run_episode_workflow_interactive_with_reuse(
+            &queue_clients,
+            cfg,
+            job,
+            Path::new(HISTORY_FILE),
+            reuse_plan,
+        )
+        .await;
         if finalize_and_save_item(
             cfg,
             "Episode",
@@ -490,12 +517,31 @@ async fn handle_batch_menu(cfg: &mut AppConfig) -> anyhow::Result<WhenDoneAction
     let mut last_save_dir: Option<PathBuf> = None;
     let mut ok_count = 0usize;
     let mut pending_records: Vec<PendingSavedRecord> = Vec::new();
+    let queue_clients = HttpClients::new(&cfg.upload_settings)?;
 
     for (idx, job) in jobs.into_iter().enumerate() {
         let batch_no = idx + 1;
         let label = batch_job_label(&job, batch_no);
         print_batch_banner(batch_no, total, &label);
-        let outcome = run_batch_group_workflow_interactive(cfg, job).await;
+        let reuse_plan = resolve_mux_dashboard_reuse_plan_cli(
+            &queue_clients,
+            cfg,
+            job.mkv_path.as_deref(),
+            job.mp4_path.as_deref(),
+            job.title_override.as_deref(),
+        )
+        .await;
+        if reuse_plan.skip_entire_episode {
+            println!(
+                "  {} Batch {}/{} ({}) dilewati — tidak ada upload dijalankan.",
+                style("⏭").cyan().bold(),
+                batch_no,
+                total,
+                style(&label).cyan()
+            );
+            continue;
+        }
+        let outcome = run_batch_group_workflow_interactive_with_reuse(cfg, job, reuse_plan).await;
         if finalize_and_save_item(
             cfg,
             "Batch",

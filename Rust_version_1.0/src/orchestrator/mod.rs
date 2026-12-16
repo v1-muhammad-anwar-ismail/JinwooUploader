@@ -1,7 +1,8 @@
 use crate::config::{AppConfig, CONFIG_FILE, WebSessionField};
 use crate::core::http::{HttpClients, is_provider_switch_abort};
 use crate::core::power::SleepGuard;
-use crate::history::{HISTORY_FILE, save_record};
+use crate::core::state::ResumableUploadState;
+use crate::history::{HISTORY_FILE, load_history, save_record};
 use crate::manifest::{
     DownloadGroupEntry, DownloadLinkItem, EpisodeManifest, StreamingServerEntry,
 };
@@ -960,6 +961,7 @@ pub const MIRRORED_FALLBACK_NOTICE: &str =
     "Sistem akan melanjutkan proses upload ke provider Mirrored.to! Pastikan setup Host Favorit Anda di Mirrored.to sudah benar!";
 pub const MUX_CONNECTIONS_URL: &str = "https://mirroruploadx.com/id/connections";
 pub const MUX_MONETIZATION_URL: &str = "https://mirroruploadx.com/id/monetization";
+pub const MUX_DASHBOARD_URL: &str = "https://mirroruploadx.com/id/dashboard";
 const MUX_SETUP_STREAM_HOSTS: &str = "Byse, Vidara, Stream Origin, EarnVids, Voe.sx";
 const MUX_SETUP_DOWNLOAD_HOSTS: &str =
     "Google Drive (OAuth), FreeDL, Pixeldrain, UploadG, ZincDrive (Batch <= 4 GiB), Mirrored.to (<= 1 GiB)";
@@ -1250,8 +1252,348 @@ where
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum MuxDashboardDuplicateCase {
+    BothTopSameTitle {
+        title: String,
+        files: [mirroruploadx::MuxDashboardTopEntry; 2],
+    },
+    TopOneMatchesTitle {
+        title: String,
+        top_entry: mirroruploadx::MuxDashboardTopEntry,
+        top_format: String,
+        remaining_format: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuxDashboardDuplicateDecision {
+    UseExistingAndContinue,
+    ReuploadAll,
+    SkipEpisode,
+}
+
+#[derive(Debug, Clone)]
+pub struct MuxEpisodeReusePlan {
+    pub skip_entire_episode: bool,
+    pub upload_mkv: bool,
+    pub upload_mp4: bool,
+    pub reused_mkv: Option<mirroruploadx::MuxUploadResult>,
+    pub reused_mp4: Option<mirroruploadx::MuxUploadResult>,
+}
+
+impl Default for MuxEpisodeReusePlan {
+    fn default() -> Self {
+        Self {
+            skip_entire_episode: false,
+            upload_mkv: true,
+            upload_mp4: true,
+            reused_mkv: None,
+            reused_mp4: None,
+        }
+    }
+}
+
+fn derive_job_clean_title(
+    mkv_path: Option<&Path>,
+    mp4_path: Option<&Path>,
+    title_override: Option<&str>,
+) -> Option<String> {
+    if let Some(ov) = title_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(ov.to_string());
+    }
+    mkv_path
+        .or(mp4_path)
+        .map(|p| parse_media_meta_with_folder_context(p, None).clean_title)
+}
+
+/// Inspects the top 2 files on MirrorUploadX Dashboard (`https://mirroruploadx.com/id/dashboard`):
+/// 1) If the top 2 files share the same base title (`clean_title`) and it matches `target_title`,
+///    returns `BothTopSameTitle`.
+/// 2) If the top 2 files have different names (or only 1 exists), checks ONLY the top-1 file;
+///    if its base title matches `target_title`, checks its format (`Mkv`/`Mp4`) and identifies any
+///    remaining format left to upload.
+pub fn inspect_mux_dashboard_for_job(
+    top2: &[mirroruploadx::MuxDashboardTopEntry],
+    target_title: &str,
+    has_mkv: bool,
+    has_mp4: bool,
+) -> Option<MuxDashboardDuplicateCase> {
+    let first = top2.first()?;
+    let meta0 = parse_media_identifier(&first.file.name);
+
+    if top2.len() >= 2 {
+        let meta1 = parse_media_identifier(&top2[1].file.name);
+        if meta0.clean_title.eq_ignore_ascii_case(&meta1.clean_title) {
+            if meta0.clean_title.eq_ignore_ascii_case(target_title) {
+                return Some(MuxDashboardDuplicateCase::BothTopSameTitle {
+                    title: meta0.clean_title,
+                    files: [top2[0].clone(), top2[1].clone()],
+                });
+            }
+            return None;
+        }
+    }
+
+    if !meta0.clean_title.eq_ignore_ascii_case(target_title) {
+        return None;
+    }
+
+    let remaining_format = if meta0.format.eq_ignore_ascii_case("Mkv") && has_mp4 {
+        Some("Mp4".to_string())
+    } else if meta0.format.eq_ignore_ascii_case("Mp4") && has_mkv {
+        Some("Mkv".to_string())
+    } else {
+        None
+    };
+
+    Some(MuxDashboardDuplicateCase::TopOneMatchesTitle {
+        title: meta0.clean_title,
+        top_entry: first.clone(),
+        top_format: meta0.format,
+        remaining_format,
+    })
+}
+
+fn format_dashboard_entry_summary(entry: &mirroruploadx::MuxDashboardTopEntry) -> String {
+    let slug = entry.file.share_slug.as_deref().unwrap_or("-");
+    let url = if slug != "-" {
+        format!("https://mirroruploadx.com/f/{}", slug)
+    } else {
+        entry.file.id.clone()
+    };
+    format!(
+        "{} ({}, {}, status: {}, {})",
+        entry.file.name,
+        format_human_size(entry.file.size_bytes),
+        entry.account_name,
+        entry.file.job_status,
+        url
+    )
+}
+
+pub fn prompt_cli_mux_dashboard_duplicate(
+    case: &MuxDashboardDuplicateCase,
+) -> MuxDashboardDuplicateDecision {
+    match case {
+        MuxDashboardDuplicateCase::BothTopSameTitle { title, files } => {
+            println!(
+                "\n{} File yang akan diupload ({}) sudah ada 2 file paling atas di MirrorUploadX ({}):",
+                style("[Deteksi Dashboard MirrorUploadX]").yellow().bold(),
+                style(title).cyan().bold(),
+                style(MUX_DASHBOARD_URL).underlined()
+            );
+            for (idx, f) in files.iter().enumerate() {
+                println!("  {}. {}", idx + 1, style(format_dashboard_entry_summary(f)).dim());
+            }
+            println!(
+                "  {} Silakan cek halaman {} apakah '{}' benar-benar sudah terupload!",
+                style("ℹ").cyan(),
+                style(MUX_DASHBOARD_URL).cyan(),
+                style(title).white().bold()
+            );
+            loop {
+                let raw: String = dialoguer::Input::new()
+                    .with_prompt(
+                        "Sudah benar-benar terupload di MirrorUploadX? (Enter = Ya sudah ada, lanjut proses berikutnya | n/N = Upload file tersebut)",
+                    )
+                    .allow_empty(true)
+                    .interact_text()
+                    .unwrap_or_default();
+                let t = raw.trim();
+                if t.is_empty() || t.eq_ignore_ascii_case("y") || t.eq_ignore_ascii_case("ya") {
+                    return MuxDashboardDuplicateDecision::UseExistingAndContinue;
+                }
+                if t.eq_ignore_ascii_case("n") || t.eq_ignore_ascii_case("no") || t.eq_ignore_ascii_case("tidak") {
+                    return MuxDashboardDuplicateDecision::ReuploadAll;
+                }
+                println!("  {} Tekan Enter / 'y' atau ketik 'n'.", style("⚠").yellow());
+            }
+        }
+        MuxDashboardDuplicateCase::TopOneMatchesTitle {
+            title,
+            top_entry,
+            top_format,
+            remaining_format,
+        } => {
+            println!(
+                "\n{} File {} (versi {}) sudah ada di file paling atas MirrorUploadX ({}):",
+                style("[Deteksi Dashboard MirrorUploadX]").yellow().bold(),
+                style(title).cyan().bold(),
+                style(top_format).green().bold(),
+                style(MUX_DASHBOARD_URL).underlined()
+            );
+            println!("  • {}", style(format_dashboard_entry_summary(top_entry)).dim());
+
+            if let Some(rem) = remaining_format {
+                let prompt = format!(
+                    "Apakah lanjut upload file \"{}\" versi {}? (Enter/Y = Ya, pakai {} yg ada & lanjut upload {} | R = Upload ulang Mkv & Mp4 | n/N = Batal/lewati)",
+                    title, rem, top_format, rem
+                );
+                loop {
+                    let raw: String = dialoguer::Input::new()
+                        .with_prompt(&prompt)
+                        .allow_empty(true)
+                        .interact_text()
+                        .unwrap_or_default();
+                    let t = raw.trim();
+                    if t.is_empty() || t.eq_ignore_ascii_case("y") || t.eq_ignore_ascii_case("ya") {
+                        return MuxDashboardDuplicateDecision::UseExistingAndContinue;
+                    }
+                    if t.eq_ignore_ascii_case("r") || t.eq_ignore_ascii_case("reupload") {
+                        return MuxDashboardDuplicateDecision::ReuploadAll;
+                    }
+                    if t.eq_ignore_ascii_case("n") || t.eq_ignore_ascii_case("no") || t.eq_ignore_ascii_case("tidak") {
+                        return MuxDashboardDuplicateDecision::SkipEpisode;
+                    }
+                    println!("  {} Tekan Enter / 'y', ketik 'r', atau ketik 'n'.", style("⚠").yellow());
+                }
+            } else {
+                println!(
+                    "  {} Silakan cek halaman {} apakah '{}' benar-benar sudah terupload!",
+                    style("ℹ").cyan(),
+                    style(MUX_DASHBOARD_URL).cyan(),
+                    style(title).white().bold()
+                );
+                loop {
+                    let raw: String = dialoguer::Input::new()
+                        .with_prompt(
+                            "Sudah benar-benar terupload di MirrorUploadX? (Enter = Ya sudah ada, lanjut proses berikutnya | n/N = Upload file tersebut)",
+                        )
+                        .allow_empty(true)
+                        .interact_text()
+                        .unwrap_or_default();
+                    let t = raw.trim();
+                    if t.is_empty() || t.eq_ignore_ascii_case("y") || t.eq_ignore_ascii_case("ya") {
+                        return MuxDashboardDuplicateDecision::UseExistingAndContinue;
+                    }
+                    if t.eq_ignore_ascii_case("n") || t.eq_ignore_ascii_case("no") || t.eq_ignore_ascii_case("tidak") {
+                        return MuxDashboardDuplicateDecision::ReuploadAll;
+                    }
+                    println!("  {} Tekan Enter / 'y' atau ketik 'n'.", style("⚠").yellow());
+                }
+            }
+        }
+    }
+}
+
+pub async fn resolve_mux_dashboard_reuse_plan_with_prompt<F>(
+    clients: &HttpClients,
+    cfg: &AppConfig,
+    mkv_path: Option<&Path>,
+    mp4_path: Option<&Path>,
+    title_override: Option<&str>,
+    mut prompt_fn: F,
+) -> MuxEpisodeReusePlan
+where
+    F: FnMut(&MuxDashboardDuplicateCase) -> MuxDashboardDuplicateDecision,
+{
+    if mirroruploadx::derive_mux_keys(cfg).is_empty() {
+        return MuxEpisodeReusePlan::default();
+    }
+    let Some(target_title) = derive_job_clean_title(mkv_path, mp4_path, title_override) else {
+        return MuxEpisodeReusePlan::default();
+    };
+    let top2 = mirroruploadx::fetch_mux_dashboard_top_files(clients, cfg, 2).await;
+    let Some(dup_case) =
+        inspect_mux_dashboard_for_job(&top2, &target_title, mkv_path.is_some(), mp4_path.is_some())
+    else {
+        return MuxEpisodeReusePlan::default();
+    };
+
+    let decision = prompt_fn(&dup_case);
+    match decision {
+        MuxDashboardDuplicateDecision::ReuploadAll => MuxEpisodeReusePlan::default(),
+        MuxDashboardDuplicateDecision::SkipEpisode => MuxEpisodeReusePlan {
+            skip_entire_episode: true,
+            ..Default::default()
+        },
+        MuxDashboardDuplicateDecision::UseExistingAndContinue => {
+            let api_base = mirroruploadx::derive_mux_api_base(cfg);
+            let mut plan = MuxEpisodeReusePlan::default();
+
+            let matched_entries: Vec<&mirroruploadx::MuxDashboardTopEntry> = match &dup_case {
+                MuxDashboardDuplicateCase::BothTopSameTitle { files, .. } => files.iter().collect(),
+                MuxDashboardDuplicateCase::TopOneMatchesTitle { top_entry, .. } => vec![top_entry],
+            };
+
+            for entry in matched_entries {
+                let fmt = parse_media_identifier(&entry.file.name).format;
+                let fetched = mirroruploadx::fetch_existing_file_mirrors_with_base(
+                    clients,
+                    &api_base,
+                    &entry.api_key,
+                    &entry.file.id,
+                    entry.file.share_slug.as_deref(),
+                )
+                .await;
+                if let Ok(mux_res) = fetched {
+                    if fmt.eq_ignore_ascii_case("Mkv") && plan.reused_mkv.is_none() {
+                        plan.reused_mkv = Some(mux_res);
+                        plan.upload_mkv = false;
+                    } else if fmt.eq_ignore_ascii_case("Mp4") && plan.reused_mp4.is_none() {
+                        plan.reused_mp4 = Some(mux_res);
+                        plan.upload_mp4 = false;
+                    }
+                }
+            }
+
+            if let Some(p) = mkv_path
+                && !plan.upload_mkv
+            {
+                ResumableUploadState::clear(&ResumableUploadState::state_file_for("mirroruploadx", p));
+            }
+            if let Some(p) = mp4_path
+                && !plan.upload_mp4
+            {
+                ResumableUploadState::clear(&ResumableUploadState::state_file_for("mirroruploadx", p));
+            }
+
+            // On BothTopSameTitle (or single-file verification) where user confirmed upload already exists,
+            // never upload missing files automatically; if nothing could be fetched, skip cleanly.
+            if matches!(dup_case, MuxDashboardDuplicateCase::BothTopSameTitle { .. }) {
+                plan.upload_mkv = false;
+                plan.upload_mp4 = false;
+                if plan.reused_mkv.is_none() && plan.reused_mp4.is_none() {
+                    plan.skip_entire_episode = true;
+                }
+            } else if let MuxDashboardDuplicateCase::TopOneMatchesTitle {
+                remaining_format: None,
+                ..
+            } = dup_case
+            {
+                plan.upload_mkv = false;
+                plan.upload_mp4 = false;
+                if plan.reused_mkv.is_none() && plan.reused_mp4.is_none() {
+                    plan.skip_entire_episode = true;
+                }
+            }
+
+            plan
+        }
+    }
+}
+
+pub async fn resolve_mux_dashboard_reuse_plan_cli(
+    clients: &HttpClients,
+    cfg: &AppConfig,
+    mkv_path: Option<&Path>,
+    mp4_path: Option<&Path>,
+    title_override: Option<&str>,
+) -> MuxEpisodeReusePlan {
+    resolve_mux_dashboard_reuse_plan_with_prompt(
+        clients,
+        cfg,
+        mkv_path,
+        mp4_path,
+        title_override,
+        prompt_cli_mux_dashboard_duplicate,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn prepare_media_source(
+async fn prepare_media_source_with_reuse(
     clients: &HttpClients,
     cfg: &mut AppConfig,
     mp: &MultiProgress,
@@ -1261,6 +1603,7 @@ async fn prepare_media_source(
     mux_role: mirroruploadx::MuxRole,
     allow_interactive_fallback: bool,
     skip_mux_prompt: &mut bool,
+    pre_resolved_mux: Option<mirroruploadx::MuxUploadResult>,
     warnings: &mut Vec<String>,
 ) -> anyhow::Result<PreparedMediaSource> {
     let meta_fs = std::fs::metadata(file_path)?;
@@ -1293,9 +1636,48 @@ async fn prepare_media_source(
         );
     }
 
-    // 1. Primary path: MirrorUploadX (up to 5 GiB)
+    // 1. Primary path: Reuse dashboard result OR upload to MirrorUploadX (up to 5 GiB)
     let has_mux_key = !mirroruploadx::derive_mux_keys(cfg).is_empty();
-    if has_mux_key && file_size <= mirroruploadx::MUX_MAX_BYTES {
+    if let Some(res) = pre_resolved_mux {
+        used_mirror_upload_x = true;
+        byse_skipped = false;
+        mirror_url = Some(res.share_url.clone());
+        mirror_hosts = res.hosts;
+        mux_job_ctx = Some((res.api_base, res.api_key, res.upload_job_id));
+        println!(
+            "  {} MirrorUploadX {} pakai link Dashboard -> {} (hemat {} kuota upload!)",
+            style("[MUX Reuse]").green().bold(),
+            role_label,
+            style(&res.share_url).green(),
+            format_human_size(file_size)
+        );
+        let need_gdrive = mirror_hosts
+            .get("googledrive")
+            .map(|e| e.status != mirrored::MirrorHostStatus::Success)
+            .unwrap_or(true);
+        let needed_streams = mirroruploadx::mux_needed_streams(mux_role);
+        let need_streams = needed_streams > 0
+            && mirroruploadx::count_mux_stream_successes(&mirror_hosts) < needed_streams;
+        let vidara_missing = mirror_hosts
+            .get("vidara")
+            .map(|e| e.status != mirrored::MirrorHostStatus::Success)
+            .unwrap_or(true);
+        if matches!(mux_role, mirroruploadx::MuxRole::Mp4 | mirroruploadx::MuxRole::Mkv)
+            && (vidara_missing || need_gdrive)
+            && let Some(ref m_to_url) = res.mirrored_to_url
+        {
+            rescue_vidara_from_mirrored(
+                clients,
+                cfg,
+                m_to_url,
+                vidara_missing,
+                need_streams,
+                &mut mirror_hosts,
+                warnings,
+            )
+            .await;
+        }
+    } else if has_mux_key && file_size <= mirroruploadx::MUX_MAX_BYTES {
         match attempt_mux_upload_with_failover_prompt(
             clients,
             cfg,
@@ -1538,6 +1920,56 @@ async fn maybe_refresh_mux_hosts_before_slot(
     }
 }
 
+async fn lookup_latest_history_url(
+    hist_path: &Path,
+    file_name: &str,
+    file_size: u64,
+    provider_name: &str,
+) -> Option<String> {
+    let records = load_history(hist_path).await.ok()?;
+    records
+        .into_iter()
+        .rev()
+        .find(|r| {
+            r.status.eq_ignore_ascii_case("berhasil")
+                && r.file_name == file_name
+                && (file_size == 0 || r.file_size_bytes == file_size)
+                && r.provider.eq_ignore_ascii_case(provider_name)
+                && !r.result_url.trim().is_empty()
+        })
+        .map(|r| r.result_url)
+}
+
+async fn preload_history_download_links(
+    clients: &HttpClients,
+    hist_path: &Path,
+    ouo_key: Option<&str>,
+    file_name: &str,
+    file_size: u64,
+    items: &mut Vec<DownloadLinkItem>,
+    warnings: &mut Vec<String>,
+) {
+    for provider in ["Acefile", "FilePress", "GDShare"] {
+        if has_download_provider(items, provider) {
+            continue;
+        }
+        if let Some(raw_url) = lookup_latest_history_url(hist_path, file_name, file_size, provider).await {
+            let short = shorten_or_warn(clients, ouo_key, &raw_url, warnings).await;
+            println!(
+                "  {} {} -> {} (reuse histori)",
+                style(format!("[{} Link]", provider)).cyan().bold(),
+                style(file_name).cyan(),
+                style(&raw_url).green()
+            );
+            items.push(DownloadLinkItem {
+                provider: provider.to_string(),
+                url: short,
+                raw_url,
+            });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn build_episode_download_group(
     clients: &HttpClients,
@@ -1546,6 +1978,7 @@ async fn build_episode_download_group(
     ouo_key: Option<&str>,
     prep: &PreparedMediaSource,
     options: DriveCopyLinkOptions<'_>,
+    reuse_history: bool,
     allow_interactive_fallback: bool,
     skipped_prompts: &mut HashSet<DriveCopyProvider>,
     raw_pending_copies: &mut Vec<(DriveCopyProvider, String, String, u64, String, bool)>,
@@ -1560,6 +1993,18 @@ async fn build_episode_download_group(
             url: short,
             raw_url: raw_m.clone(),
         });
+    }
+    if reuse_history {
+        preload_history_download_links(
+            clients,
+            hist_path,
+            ouo_key,
+            &prep.file_name,
+            prep.file_size,
+            &mut dl_items,
+            warnings,
+        )
+        .await;
     }
     if let Some(gd_url) = &prep.gdrive_url {
         let (new_items, pending_for_file, updated) = resolve_all_drive_copy_links(
@@ -1630,6 +2075,23 @@ pub async fn run_episode_workflow_interactive_with_clients(
     job: EpisodeJobInput,
     hist_path: &Path,
 ) -> anyhow::Result<WorkflowExecutionResult> {
+    run_episode_workflow_interactive_with_reuse(
+        clients,
+        cfg,
+        job,
+        hist_path,
+        MuxEpisodeReusePlan::default(),
+    )
+    .await
+}
+
+pub async fn run_episode_workflow_interactive_with_reuse(
+    clients: &HttpClients,
+    cfg: &mut AppConfig,
+    job: EpisodeJobInput,
+    hist_path: &Path,
+    mut reuse_plan: MuxEpisodeReusePlan,
+) -> anyhow::Result<WorkflowExecutionResult> {
     let _sleep_guard = SleepGuard::acquire();
     let clients = clients.clone();
     let mp = MultiProgress::new();
@@ -1662,8 +2124,12 @@ pub async fn run_episode_workflow_interactive_with_clients(
     // - Mode MirrorUploadX (Server 4-6 MKV): Server 4 (Vidara->...), Server 5 (StreamOrigin->...), Server 6 (Byse->Vidara->StreamOrigin->EarnVids->Voe->...)
     // - Mode Fallback Mirrored.to (Server 1-3 total): Server 2 (Vidara->Byse->Voe->GDPlayer)
     // =========================================================
-    if let Some(mkv_path) = &job.mkv_path {
-        let mut mkv_prep = prepare_media_source(
+    let reused_mkv_mux = reuse_plan.reused_mkv.take();
+    if let Some(mkv_path) = &job.mkv_path
+        && (reuse_plan.upload_mkv || reused_mkv_mux.is_some())
+    {
+        let mkv_was_reused = reused_mkv_mux.is_some();
+        let mut mkv_prep = prepare_media_source_with_reuse(
             &clients,
             cfg,
             &mp,
@@ -1673,6 +2139,7 @@ pub async fn run_episode_workflow_interactive_with_clients(
             mirroruploadx::MuxRole::Mkv,
             job.allow_interactive_fallback,
             &mut skip_mux_prompt,
+            reused_mkv_mux,
             &mut warnings,
         )
         .await?;
@@ -1773,6 +2240,7 @@ pub async fn run_episode_workflow_interactive_with_clients(
                 include_filepress: true,
                 pre_filepress_url: None,
             },
+            mkv_was_reused,
             job.allow_interactive_fallback,
             &mut skipped_prompts,
             &mut raw_pending_copies,
@@ -1788,8 +2256,12 @@ pub async fn run_episode_workflow_interactive_with_clients(
     // - Mode MirrorUploadX (Server 1-3 MP4): Server 1 (Byse->...), Server 2 (Vidara->...), Server 3 (Hydrax)
     // - Mode Fallback Mirrored.to (Server 1-3 total): Server 1 (Byse->Vidara->Voe->GDPlayer), Server 3 (Hydrax)
     // =========================================================
-    if let Some(mp4_path) = &job.mp4_path {
-        let mut mp4_prep = prepare_media_source(
+    let reused_mp4_mux = reuse_plan.reused_mp4.take();
+    if let Some(mp4_path) = &job.mp4_path
+        && (reuse_plan.upload_mp4 || reused_mp4_mux.is_some())
+    {
+        let mp4_was_reused = reused_mp4_mux.is_some();
+        let mut mp4_prep = prepare_media_source_with_reuse(
             &clients,
             cfg,
             &mp,
@@ -1799,6 +2271,7 @@ pub async fn run_episode_workflow_interactive_with_clients(
             mirroruploadx::MuxRole::Mp4,
             job.allow_interactive_fallback,
             &mut skip_mux_prompt,
+            reused_mp4_mux,
             &mut warnings,
         )
         .await?;
@@ -1895,17 +2368,38 @@ pub async fn run_episode_workflow_interactive_with_clients(
             }
         }
 
-        let s3_url = resolve_server_3_abyss(
-            &clients,
-            cfg,
-            &mp,
-            &mp4_prep.file_path,
-            &mp4_prep.file_name,
-            mp4_prep.file_size,
-            mp4_prep.gdrive_url.as_deref(),
-            &mut warnings,
-        )
-        .await;
+        let s3_url = if mp4_was_reused {
+            if let Some(hist_abyss) =
+                lookup_latest_history_url(hist_path, &mp4_prep.file_name, mp4_prep.file_size, "abyss")
+                    .await
+            {
+                Some(hist_abyss)
+            } else {
+                resolve_server_3_abyss(
+                    &clients,
+                    cfg,
+                    &mp,
+                    &mp4_prep.file_path,
+                    &mp4_prep.file_name,
+                    mp4_prep.file_size,
+                    mp4_prep.gdrive_url.as_deref(),
+                    &mut warnings,
+                )
+                .await
+            }
+        } else {
+            resolve_server_3_abyss(
+                &clients,
+                cfg,
+                &mp,
+                &mp4_prep.file_path,
+                &mp4_prep.file_name,
+                mp4_prep.file_size,
+                mp4_prep.gdrive_url.as_deref(),
+                &mut warnings,
+            )
+            .await
+        };
 
         if let Some(url) = s3_url {
             mp4_has_server_3 = true;
@@ -1933,6 +2427,7 @@ pub async fn run_episode_workflow_interactive_with_clients(
                 include_filepress: true,
                 pre_filepress_url: None,
             },
+            mp4_was_reused,
             job.allow_interactive_fallback,
             &mut skipped_prompts,
             &mut raw_pending_copies,
@@ -2130,6 +2625,7 @@ async fn upload_single_batch_file(
     bar_label: &str,
     allow_interactive_fallback: bool,
     skip_mux_prompt: &mut bool,
+    pre_resolved_mux: Option<mirroruploadx::MuxUploadResult>,
     skipped_prompts: &mut HashSet<DriveCopyProvider>,
     warnings: &mut Vec<String>,
 ) -> anyhow::Result<(
@@ -2143,7 +2639,8 @@ async fn upload_single_batch_file(
         .split_whitespace()
         .last()
         .unwrap_or("Batch");
-    let prep = prepare_media_source(
+    let was_reused = pre_resolved_mux.is_some();
+    let prep = prepare_media_source_with_reuse(
         clients,
         cfg,
         mp,
@@ -2153,6 +2650,7 @@ async fn upload_single_batch_file(
         mirroruploadx::MuxRole::Batch,
         allow_interactive_fallback,
         skip_mux_prompt,
+        pre_resolved_mux,
         warnings,
     )
     .await?;
@@ -2168,6 +2666,18 @@ async fn upload_single_batch_file(
             url: short,
             raw_url: raw_m.clone(),
         });
+    }
+    if was_reused {
+        preload_history_download_links(
+            clients,
+            hist_path,
+            ouo_key,
+            &prep.file_name,
+            prep.file_size,
+            &mut items,
+            warnings,
+        )
+        .await;
     }
 
     if let Some(raw_gd) = &prep.gdrive_url {
@@ -2238,6 +2748,14 @@ pub async fn run_batch_group_workflow_interactive(
     cfg: &mut AppConfig,
     job: BatchGroupJob,
 ) -> anyhow::Result<WorkflowExecutionResult> {
+    run_batch_group_workflow_interactive_with_reuse(cfg, job, MuxEpisodeReusePlan::default()).await
+}
+
+pub async fn run_batch_group_workflow_interactive_with_reuse(
+    cfg: &mut AppConfig,
+    job: BatchGroupJob,
+    mut reuse_plan: MuxEpisodeReusePlan,
+) -> anyhow::Result<WorkflowExecutionResult> {
     let _sleep_guard = SleepGuard::acquire();
     let clients = HttpClients::new(&cfg.upload_settings)?;
     let mp = MultiProgress::new();
@@ -2253,18 +2771,25 @@ pub async fn run_batch_group_workflow_interactive(
     let mut skipped_prompts: HashSet<DriveCopyProvider> = HashSet::new();
     let mut skip_mux_prompt = false;
 
-    let mut ordered: Vec<(&str, PathBuf)> = Vec::new();
-    if let Some(mkv_path) = job.mkv_path {
-        ordered.push(("[GDrive MKV]", mkv_path));
+    let reused_mkv = reuse_plan.reused_mkv.take();
+    let reused_mp4 = reuse_plan.reused_mp4.take();
+
+    let mut ordered: Vec<(&str, PathBuf, Option<mirroruploadx::MuxUploadResult>)> = Vec::new();
+    if let Some(mkv_path) = job.mkv_path
+        && (reuse_plan.upload_mkv || reused_mkv.is_some())
+    {
+        ordered.push(("[GDrive MKV]", mkv_path, reused_mkv));
     }
-    if let Some(mp4_path) = job.mp4_path {
-        ordered.push(("[GDrive MP4]", mp4_path));
+    if let Some(mp4_path) = job.mp4_path
+        && (reuse_plan.upload_mp4 || reused_mp4.is_some())
+    {
+        ordered.push(("[GDrive MP4]", mp4_path, reused_mp4));
     }
     for extra in job.extra_files {
-        ordered.push(("[GDrive Batch]", extra));
+        ordered.push(("[GDrive Batch]", extra, None));
     }
 
-    for (bar_label, file_path) in ordered {
+    for (bar_label, file_path, pre_resolved) in ordered {
         let (clean_title, entry, pending_for_file, updated) = upload_single_batch_file(
             &clients,
             cfg,
@@ -2275,6 +2800,7 @@ pub async fn run_batch_group_workflow_interactive(
             bar_label,
             job.allow_interactive_fallback,
             &mut skip_mux_prompt,
+            pre_resolved,
             &mut skipped_prompts,
             &mut warnings,
         )
@@ -2346,6 +2872,7 @@ pub async fn run_batch_workflow(
             "[GDrive Batch]",
             job.allow_interactive_fallback,
             &mut skip_mux_prompt,
+            None,
             &mut skipped_prompts,
             &mut warnings,
         )

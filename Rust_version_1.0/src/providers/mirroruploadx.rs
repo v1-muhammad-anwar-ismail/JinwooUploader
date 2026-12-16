@@ -1,5 +1,5 @@
 use crate::config::{AppConfig, EmbedDomains, UploadSettings};
-use crate::core::http::{HttpClients, is_provider_switch_abort, send_chunk_with_upload_watchdog};
+use crate::core::http::{HttpClients, run_future_with_upload_watchdog};
 use crate::core::state::ResumableUploadState;
 use crate::providers::mirrored::{MirrorHostEntry, MirrorHostStatus};
 use crate::providers::{byse, is_server_outage_status, vidara, voe};
@@ -7,17 +7,21 @@ use bytes::Bytes;
 use console::style;
 use futures_util::stream;
 use indicatif::{ProgressBar, ProgressStyle};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 pub const DEFAULT_MUX_API_BASE: &str = "https://api.mirroruploadx.com";
 pub const MUX_MAX_BYTES: u64 = 5_368_709_120; // 5 GiB
 pub const MUX_MIRRORED_MAX_BYTES: u64 = 1_073_741_824; // 1 GiB
 pub const MUX_ZINCDRIVE_MAX_BYTES: u64 = 4_294_967_296; // 4 GiB
+const MUX_UPLOAD_LANES: usize = 3;
+const MUX_CHUNK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, thiserror::Error)]
 #[error("MirrorUploadX tidak tersedia / batas tercapai ({code}): {message}")]
@@ -37,6 +41,65 @@ pub enum MuxRole {
     Mp4,
     Mkv,
     Batch,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MuxDashboardFile {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub job_status: String,
+    #[serde(default)]
+    pub share_slug: Option<String>,
+    #[serde(default)]
+    pub mirror_count: u64,
+    #[serde(default)]
+    pub mirror_total: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MuxDashboardTopEntry {
+    pub account_name: String,
+    pub api_key: String,
+    pub file: MuxDashboardFile,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FilesListData {
+    #[serde(default)]
+    items: Vec<MuxDashboardFile>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileMirrorsData {
+    #[serde(default)]
+    file_id: String,
+    #[serde(default)]
+    job_status: String,
+    #[serde(default)]
+    share_slug: Option<String>,
+    #[serde(default)]
+    mirrors: Vec<FileMirrorEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileMirrorEntry {
+    #[serde(default)]
+    provider_slug: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -530,13 +593,29 @@ pub async fn upload_and_mirror_with_tracking(
             Err(e) => {
                 let try_next_key = e
                     .downcast_ref::<MuxFailoverError>()
+                    .is_some_and(|fe| {
+                        let code_up = fe.code.to_ascii_uppercase();
+                        fe.is_quota
+                            || fe.is_auth
+                            || code_up == "RATE_LIMITED"
+                            || code_up == "NETWORK"
+                            || code_up == "MUX_UNAVAILABLE"
+                            || code_up.starts_with("HTTP_5")
+                    });
+                let is_quota_or_auth = e
+                    .downcast_ref::<MuxFailoverError>()
                     .is_some_and(|fe| fe.is_quota || fe.is_auth);
                 last_err = Some(e);
                 if try_next_key && idx + 1 < total_keys {
                     if let Some(bar) = pb {
+                        let reason_msg = if is_quota_or_auth {
+                            "penuh/ditolak"
+                        } else {
+                            "gagal sementara"
+                        };
                         bar.println(format!(
-                            "  ⚠ Akun {} penuh/ditolak, mencoba {}...",
-                            entry.name, entries[idx + 1].name
+                            "  ⚠ Akun {} {}, mencoba {}...",
+                            entry.name, reason_msg, entries[idx + 1].name
                         ));
                     }
                     continue;
@@ -652,196 +731,44 @@ pub async fn upload_and_mirror_with_base(
         let _ = init_state.save(&state_path);
     }
 
-    // 3. Send missing chunks sequentially with byte-level ProgressBar + watchdog + resync
+    // 3. Send missing chunks with bounded parallel lanes (`LANES = 3` when `maxChunksAhead >= 1`)
+    //    protected by shared byte-level ProgressBar + aggregate stall/low-speed watchdog + resync.
     let (file_id, dist_opt) = if let Some(done) = completing_dist {
         done
     } else {
-        let mut confirmed = uploaded_bytes;
-        let mut ahead_set: HashSet<u64> = received_ahead.into_iter().collect();
-        let mut _window = max_chunks_ahead;
+        let confirmed = uploaded_bytes;
+        let ahead_set: HashSet<u64> = received_ahead.into_iter().collect();
         let stall_timeout = Duration::from_secs(settings.stall_timeout_secs.max(30));
         let min_speed_bps = settings.min_upload_speed_kbps.saturating_mul(1024);
         let low_speed_window = Duration::from_secs(settings.low_speed_window_secs);
         let max_retries = settings.max_retries_per_chunk.max(3).min(8);
 
-        let mut file = tokio::fs::File::open(file_path).await?;
-        let mut completed_reply: Option<(String, Option<DistributionStartData>)> = None;
+        let chunk_fut = upload_mux_chunks_concurrent(
+            clients,
+            base_trimmed,
+            api_key,
+            &session_id,
+            file_path,
+            file_size,
+            chunk_size,
+            confirmed,
+            ahead_set,
+            max_chunks_ahead,
+            max_retries,
+            &state_path,
+            &key_tag,
+            pb,
+        );
 
-        while confirmed < file_size {
-            while ahead_set.contains(&confirmed) {
-                let step = chunk_size.min(file_size - confirmed);
-                confirmed += step;
-            }
-            if confirmed >= file_size {
-                break;
-            }
-
-            let len = chunk_size.min(file_size - confirmed) as usize;
-            file.seek(std::io::SeekFrom::Start(confirmed)).await?;
-            let mut buf = vec![0u8; len];
-            file.read_exact(&mut buf).await?;
-            let chunk_bytes = Bytes::from(buf);
-
-            let mut chunk_done = false;
-            let mut last_chunk_err: Option<anyhow::Error> = None;
-
-            for attempt in 1..=max_retries {
-                if let Some(bar) = pb {
-                    bar.set_position(confirmed);
-                }
-
-                let body_stream = stream_bytes_with_progress(
-                    chunk_bytes.clone(),
-                    pb.cloned(),
-                    64 * 1024,
-                );
-                let url = format!("{}/api/v1/upload-sessions/{}/chunks", base_trimmed, session_id);
-                let req = clients
-                    .upload
-                    .patch(&url)
-                    .header("x-api-key", api_key)
-                    .header("upload-offset", confirmed.to_string())
-                    .header("content-type", "application/offset+octet-stream")
-                    .header("content-length", len.to_string())
-                    .body(reqwest::Body::wrap_stream(body_stream));
-
-                let send_res = send_chunk_with_upload_watchdog(
-                    req,
-                    len as u64,
-                    pb,
-                    stall_timeout,
-                    min_speed_bps,
-                    low_speed_window,
-                )
-                .await;
-
-                match send_res {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        let retry_after = parse_retry_after(resp.headers());
-                        let text = resp.text().await.unwrap_or_default();
-
-                        if status.is_success() {
-                            let parsed: MuxEnvelope<SessionStatusData> =
-                                serde_json::from_str(&text).map_err(|e| {
-                                    anyhow::anyhow!("Gagal parse respon chunk MUX: {} ({})", e, text)
-                                })?;
-                            if !parsed.success {
-                                let err_body = parsed.error.unwrap_or(MuxApiErrorBody {
-                                    code: "MUX_CHUNK_ERROR".to_string(),
-                                    message: text.clone(),
-                                    retryable: false,
-                                });
-                                let classified = classify_mux_error(status, &err_body, retry_after);
-                                if !classified.retryable || attempt >= max_retries {
-                                    return Err(classified.err);
-                                }
-                                last_chunk_err = Some(classified.err);
-                            } else if let Some(data) = parsed.data {
-                                if let Some(w) = data.max_chunks_ahead {
-                                    _window = w;
-                                }
-                                if let Some(fid) = data.file_id {
-                                    completed_reply = Some((fid, data.distribution));
-                                    confirmed = file_size;
-                                    chunk_done = true;
-                                    break;
-                                }
-                                confirmed = confirmed.max(data.uploaded_bytes).max(confirmed + len as u64);
-                                for o in data.received_ahead {
-                                    ahead_set.insert(o);
-                                }
-                                chunk_done = true;
-                                break;
-                            } else {
-                                confirmed += len as u64;
-                                chunk_done = true;
-                                break;
-                            }
-                        } else {
-                            let parsed_err = parse_mux_error_envelope(&text, status);
-                            if parsed_err.code == "CHUNK_OFFSET_CONFLICT"
-                                || parsed_err.code == "CHUNK_WINDOW_EXCEEDED"
-                            {
-                                if let Ok(s) = fetch_session_status(
-                                    clients,
-                                    base_trimmed,
-                                    api_key,
-                                    &session_id,
-                                )
-                                .await
-                                {
-                                    confirmed = s.uploaded_bytes;
-                                    ahead_set = s.received_ahead.into_iter().collect();
-                                    if let Some(fid) = s.file_id {
-                                        completed_reply = Some((fid, s.distribution));
-                                        confirmed = file_size;
-                                    }
-                                    chunk_done = true;
-                                    break;
-                                }
-                            }
-                            let classified = classify_mux_error(status, &parsed_err, retry_after);
-                            if is_mux_failover_error(&classified.err) || !classified.retryable {
-                                return Err(classified.err);
-                            }
-                            last_chunk_err = Some(classified.err);
-                        }
-                    }
-                    Err(e) => {
-                        if is_provider_switch_abort(&e) {
-                            return Err(e);
-                        }
-                        last_chunk_err = Some(e);
-                    }
-                }
-
-                // Wait and resync before retrying lost chunk response
-                let wait_secs = (1u64 << attempt.min(4)).min(20);
-                tokio::time::sleep(Duration::from_secs(wait_secs)).await;
-                if let Ok(s) = fetch_session_status(clients, base_trimmed, api_key, &session_id).await {
-                    if let Some(fid) = s.file_id {
-                        completed_reply = Some((fid, s.distribution));
-                        confirmed = file_size;
-                        chunk_done = true;
-                        break;
-                    }
-                    if s.uploaded_bytes >= confirmed + len as u64
-                        || s.received_ahead.contains(&confirmed)
-                    {
-                        confirmed = s.uploaded_bytes.max(confirmed + len as u64);
-                        for o in s.received_ahead {
-                            ahead_set.insert(o);
-                        }
-                        chunk_done = true;
-                        break;
-                    }
-                    confirmed = s.uploaded_bytes;
-                }
-            }
-
-            if !chunk_done {
-                return Err(last_chunk_err.unwrap_or_else(|| {
-                    anyhow::Error::new(MuxFailoverError {
-                        code: "MUX_UPLOAD_FAILED".to_string(),
-                        message: format!("Chunk upload MUX gagal di offset {}", confirmed),
-                        is_quota: false,
-                        is_auth: false,
-                    })
-                }));
-            }
-
-            let st = ResumableUploadState {
-                provider: "mirroruploadx".to_string(),
-                file_path: file_path.to_string_lossy().to_string(),
-                file_size,
-                file_modified_secs: mtime,
-                session_uri: format!("{}/api/v1/upload-sessions/{}", base_trimmed, session_id),
-                bytes_uploaded: confirmed.min(file_size),
-                folder_id: Some(key_tag.clone()),
-            };
-            let _ = st.save(&state_path);
-        }
+        let completed_reply = run_future_with_upload_watchdog(
+            chunk_fut,
+            file_size,
+            pb,
+            stall_timeout,
+            min_speed_bps,
+            low_speed_window,
+        )
+        .await?;
 
         if let Some(bar) = pb {
             bar.set_position(file_size);
@@ -966,6 +893,178 @@ pub fn map_mux_task_status(raw_status: &str) -> MirrorHostStatus {
     }
 }
 
+fn merge_mux_mirror_entry(
+    hosts: &mut HashMap<String, MirrorHostEntry>,
+    provider_slug: &str,
+    raw_status: &str,
+    raw_url: Option<&str>,
+) -> bool {
+    let canon = normalize_mux_slug(provider_slug);
+    let mstatus = map_mux_task_status(raw_status);
+    let url_clean = raw_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let was_ok = hosts
+        .get(&canon)
+        .map(|cur| cur.status == MirrorHostStatus::Success && cur.direct_or_fetch_url.is_some())
+        .unwrap_or(false);
+    let newly_succeeded = !was_ok && mstatus == MirrorHostStatus::Success && url_clean.is_some();
+    if !was_ok || mstatus == MirrorHostStatus::Success {
+        hosts.insert(
+            canon.clone(),
+            MirrorHostEntry {
+                host_name: canon,
+                status: mstatus,
+                direct_or_fetch_url: url_clean,
+            },
+        );
+    }
+    newly_succeeded
+}
+
+/// Fetches the newest `limit` files shown on a MirrorUploadX account's dashboard (`/api/v1/files`).
+pub async fn fetch_mux_dashboard_top_files_with_base(
+    clients: &HttpClients,
+    api_base: &str,
+    api_key: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<MuxDashboardFile>> {
+    let url = format!(
+        "{}/api/v1/files?limit={}",
+        api_base.trim_end_matches('/'),
+        limit.max(1)
+    );
+    let resp = clients
+        .control
+        .get(&url)
+        .header("x-api-key", api_key)
+        .send()
+        .await?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        anyhow::bail!("GET /api/v1/files HTTP {}: {}", status, text);
+    }
+    let parsed: MuxEnvelope<FilesListData> = serde_json::from_str(&text)?;
+    if !parsed.success {
+        anyhow::bail!("MirrorUploadX /files gagal: {}", text);
+    }
+    Ok(parsed.data.map(|d| d.items).unwrap_or_default())
+}
+
+/// Fetches the top `limit` newest completed/active dashboard files across configured MirrorUploadX keys.
+pub async fn fetch_mux_dashboard_top_files(
+    clients: &HttpClients,
+    cfg: &AppConfig,
+    limit: usize,
+) -> Vec<MuxDashboardTopEntry> {
+    let api_base = derive_mux_api_base(cfg);
+    let entries = derive_mux_key_entries(cfg);
+    let mut combined: Vec<MuxDashboardTopEntry> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for entry in entries {
+        if let Ok(items) =
+            fetch_mux_dashboard_top_files_with_base(clients, &api_base, &entry.api_key, limit).await
+        {
+            for file in items {
+                let job_low = file.job_status.trim().to_ascii_lowercase();
+                if matches!(
+                    job_low.as_str(),
+                    "failed" | "cancelled" | "quarantined" | "expired" | "deleted"
+                ) {
+                    continue;
+                }
+                if seen_ids.insert(file.id.clone()) {
+                    combined.push(MuxDashboardTopEntry {
+                        account_name: entry.name.clone(),
+                        api_key: entry.api_key.clone(),
+                        file,
+                    });
+                }
+            }
+        }
+    }
+
+    combined.sort_by(|a, b| b.file.created_at.cmp(&a.file.created_at));
+    combined.truncate(limit);
+    combined
+}
+
+/// Fetches mirrors & share URL of an existing MirrorUploadX file (`/api/v1/files/{id}/mirrors`)
+/// so a previously uploaded file can be reused cleanly without re-uploading bytes.
+pub async fn fetch_existing_file_mirrors_with_base(
+    clients: &HttpClients,
+    api_base: &str,
+    api_key: &str,
+    file_id: &str,
+    fallback_share_slug: Option<&str>,
+) -> anyhow::Result<MuxUploadResult> {
+    let base_trimmed = api_base.trim_end_matches('/');
+    let url = format!("{}/api/v1/files/{}/mirrors", base_trimmed, file_id);
+    let resp = clients
+        .control
+        .get(&url)
+        .header("x-api-key", api_key)
+        .send()
+        .await?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        anyhow::bail!("GET /api/v1/files/{}/mirrors HTTP {}: {}", file_id, status, text);
+    }
+    let parsed: MuxEnvelope<FileMirrorsData> = serde_json::from_str(&text)?;
+    let data = parsed
+        .data
+        .filter(|_| parsed.success)
+        .ok_or_else(|| anyhow::anyhow!("Data mirrors kosong untuk file {}", file_id))?;
+
+    let mut hosts = HashMap::new();
+    for m in &data.mirrors {
+        merge_mux_mirror_entry(
+            &mut hosts,
+            &m.provider_slug,
+            &m.status,
+            m.url.as_deref(),
+        );
+    }
+    let mirrored_to_url = hosts
+        .get("mirroredto")
+        .filter(|e| e.status == MirrorHostStatus::Success)
+        .and_then(|e| e.direct_or_fetch_url.clone());
+
+    let site_base = derive_mux_site_base(base_trimmed);
+    let slug = data
+        .share_slug
+        .as_deref()
+        .or(fallback_share_slug)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(file_id);
+    let share_url = format!("{}/f/{}", site_base, slug);
+
+    Ok(MuxUploadResult {
+        file_id: if data.file_id.is_empty() {
+            file_id.to_string()
+        } else {
+            data.file_id
+        },
+        upload_job_id: file_id.to_string(),
+        share_url,
+        job_status: if data.job_status.is_empty() {
+            "completed".to_string()
+        } else {
+            data.job_status
+        },
+        hosts,
+        mirrored_to_url,
+        api_base: base_trimmed.to_string(),
+        api_key: api_key.to_string(),
+    })
+}
+
 /// Performs a single non-blocking GET check against `/api/v1/mirror-tasks/{job_id}` and merges any
 /// newly completed host URLs into `hosts`. Returns `true` if at least one new `Success` URL arrived.
 pub async fn refresh_mux_hosts_into(
@@ -1000,31 +1099,8 @@ pub async fn refresh_mux_hosts_into(
 
     let mut newly_succeeded = false;
     for t in &job.tasks {
-        let canon = normalize_mux_slug(&t.provider_slug);
-        let mstatus = map_mux_task_status(&t.status);
-        let url_clean = t
-            .mirror_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
-
-        let was_ok = hosts
-            .get(&canon)
-            .map(|cur| cur.status == MirrorHostStatus::Success && cur.direct_or_fetch_url.is_some())
-            .unwrap_or(false);
-        if !was_ok && mstatus == MirrorHostStatus::Success && url_clean.is_some() {
+        if merge_mux_mirror_entry(hosts, &t.provider_slug, &t.status, t.mirror_url.as_deref()) {
             newly_succeeded = true;
-        }
-        if !was_ok || mstatus == MirrorHostStatus::Success {
-            hosts.insert(
-                canon.clone(),
-                MirrorHostEntry {
-                    host_name: canon,
-                    status: mstatus,
-                    direct_or_fetch_url: url_clean,
-                },
-            );
         }
     }
     newly_succeeded
@@ -1502,27 +1578,489 @@ fn is_mux_poll_satisfied(
     true
 }
 
-fn stream_bytes_with_progress(
+struct MuxChunkProgressState {
+    base_bytes: u64,
+    inflight: HashMap<u64, u64>,
+    file_size: u64,
+}
+
+#[derive(Clone)]
+struct MuxChunkProgressTracker {
+    pb: Option<ProgressBar>,
+    state: Arc<Mutex<MuxChunkProgressState>>,
+}
+
+impl MuxChunkProgressTracker {
+    fn new(pb: Option<ProgressBar>, initial_base: u64, file_size: u64) -> Self {
+        let tracker = Self {
+            pb,
+            state: Arc::new(Mutex::new(MuxChunkProgressState {
+                base_bytes: initial_base,
+                inflight: HashMap::new(),
+                file_size,
+            })),
+        };
+        tracker.sync_pb();
+        tracker
+    }
+
+    fn sync_pb(&self) {
+        if let Some(ref bar) = self.pb
+            && let Ok(guard) = self.state.lock()
+        {
+            let inflight_sum: u64 = guard.inflight.values().copied().sum();
+            let pos = guard
+                .base_bytes
+                .saturating_add(inflight_sum)
+                .min(guard.file_size);
+            bar.set_position(pos);
+        }
+    }
+
+    fn set_lane_sent(&self, start: u64, sent: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.inflight.insert(start, sent);
+        }
+        self.sync_pb();
+    }
+
+    fn inc_lane_sent(&self, start: u64, delta: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            let entry = guard.inflight.entry(start).or_insert(0);
+            *entry = entry.saturating_add(delta);
+        }
+        self.sync_pb();
+    }
+
+    fn finish_lane_and_set_base(&self, start: u64, base_bytes: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.inflight.remove(&start);
+            guard.base_bytes = base_bytes;
+        }
+        self.sync_pb();
+    }
+
+    fn reset_base(&self, base_bytes: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.inflight.clear();
+            guard.base_bytes = base_bytes;
+        }
+        self.sync_pb();
+    }
+}
+
+fn stream_chunk_with_tracker(
     data: Bytes,
-    progress: Option<ProgressBar>,
+    start: u64,
+    tracker: MuxChunkProgressTracker,
     piece_size: usize,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send {
     let total = data.len();
     stream::unfold(0usize, move |offset| {
         let buf = data.clone();
-        let pb = progress.clone();
+        let tr = tracker.clone();
         async move {
             if offset >= total {
                 return None;
             }
             let end = (offset + piece_size).min(total);
             let slice = buf.slice(offset..end);
-            if let Some(ref bar) = pb {
-                bar.inc((end - offset) as u64);
-            }
+            tr.inc_lane_sent(start, (end - offset) as u64);
             Some((Ok(slice), end))
         }
     })
+}
+
+enum MuxChunkOutcome {
+    Reply(SessionStatusData),
+    CompletedByResync(SessionStatusData),
+    NoDataAdvanced,
+    Resync(String),
+}
+
+fn is_mux_resync_code(code: &str) -> bool {
+    matches!(
+        code,
+        "CHUNK_OFFSET_CONFLICT" | "CHUNK_MISALIGNED" | "CHUNK_OUT_OF_WINDOW" | "CHUNK_WINDOW_EXCEEDED"
+    )
+}
+
+fn compute_progress_base(
+    confirmed: u64,
+    ahead_set: &HashSet<u64>,
+    chunk_size: u64,
+    file_size: u64,
+) -> u64 {
+    let mut base = confirmed;
+    for &s in ahead_set {
+        if s >= confirmed && s < file_size {
+            base = base.saturating_add(chunk_size.min(file_size - s));
+        }
+    }
+    base.min(file_size)
+}
+
+fn advance_confirmed_prefix(
+    confirmed: &mut u64,
+    ahead_set: &mut HashSet<u64>,
+    chunk_size: u64,
+    file_size: u64,
+) {
+    while ahead_set.contains(confirmed) && *confirmed < file_size {
+        let step = chunk_size.min(file_size - *confirmed);
+        ahead_set.remove(confirmed);
+        *confirmed += step;
+    }
+}
+
+fn next_mux_chunk_start(
+    confirmed: u64,
+    file_size: u64,
+    chunk_size: u64,
+    window: u64,
+    parallel: bool,
+    ahead_set: &HashSet<u64>,
+    in_flight: &HashSet<u64>,
+) -> Option<u64> {
+    if confirmed >= file_size {
+        return None;
+    }
+    if !parallel {
+        return if in_flight.is_empty() {
+            Some(confirmed)
+        } else {
+            None
+        };
+    }
+    if in_flight.len() >= MUX_UPLOAD_LANES {
+        return None;
+    }
+    let max_offset = confirmed.saturating_add(window.saturating_mul(chunk_size));
+    let mut s = confirmed;
+    while s < file_size && s <= max_offset {
+        if !ahead_set.contains(&s) && !in_flight.contains(&s) {
+            return Some(s);
+        }
+        s = s.saturating_add(chunk_size);
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_single_mux_chunk_with_retries(
+    clients: HttpClients,
+    base_trimmed: String,
+    api_key: String,
+    session_id: String,
+    file_path: std::path::PathBuf,
+    file_size: u64,
+    start: u64,
+    len: usize,
+    max_retries: u32,
+    tracker: MuxChunkProgressTracker,
+) -> anyhow::Result<(u64, usize, MuxChunkOutcome)> {
+    let mut file = tokio::fs::File::open(&file_path).await?;
+    file.seek(std::io::SeekFrom::Start(start)).await?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf).await?;
+    let chunk_bytes = Bytes::from(buf);
+    let url = format!("{}/api/v1/upload-sessions/{}/chunks", base_trimmed, session_id);
+    let mut last_chunk_err: Option<anyhow::Error> = None;
+
+    for attempt in 1..=max_retries {
+        tracker.set_lane_sent(start, 0);
+        let body_stream =
+            stream_chunk_with_tracker(chunk_bytes.clone(), start, tracker.clone(), 64 * 1024);
+
+        let send_res = clients
+            .upload
+            .patch(&url)
+            .header("x-api-key", &api_key)
+            .header("upload-offset", start.to_string())
+            .header("content-type", "application/offset+octet-stream")
+            .header("content-length", len.to_string())
+            .timeout(MUX_CHUNK_TIMEOUT)
+            .body(reqwest::Body::wrap_stream(body_stream))
+            .send()
+            .await;
+
+        let mut retry_after_wait: Option<u64> = None;
+
+        match send_res {
+            Ok(resp) => {
+                let status = resp.status();
+                let retry_after = parse_retry_after(resp.headers());
+                let text = resp.text().await.unwrap_or_default();
+
+                if status.is_success() {
+                    let parsed: MuxEnvelope<SessionStatusData> =
+                        serde_json::from_str(&text).map_err(|e| {
+                            anyhow::anyhow!("Gagal parse respon chunk MUX: {} ({})", e, text)
+                        })?;
+                    if !parsed.success {
+                        let err_body = parsed.error.unwrap_or(MuxApiErrorBody {
+                            code: "MUX_CHUNK_ERROR".to_string(),
+                            message: text.clone(),
+                            retryable: false,
+                        });
+                        let classified = classify_mux_error(status, &err_body, retry_after);
+                        if !classified.retryable || attempt >= max_retries {
+                            return Err(classified.err);
+                        }
+                        retry_after_wait = retry_after;
+                        last_chunk_err = Some(classified.err);
+                    } else if let Some(data) = parsed.data {
+                        return Ok((start, len, MuxChunkOutcome::Reply(data)));
+                    } else {
+                        return Ok((start, len, MuxChunkOutcome::NoDataAdvanced));
+                    }
+                } else {
+                    let parsed_err = parse_mux_error_envelope(&text, status);
+                    if is_mux_resync_code(&parsed_err.code) {
+                        return Ok((start, len, MuxChunkOutcome::Resync(parsed_err.code)));
+                    }
+                    let classified = classify_mux_error(status, &parsed_err, retry_after);
+                    // Only abort immediately on non-retryable client/auth/quota errors; retry transient 5xx (502/503/504) & 429!
+                    if !classified.retryable {
+                        return Err(classified.err);
+                    }
+                    retry_after_wait = retry_after;
+                    last_chunk_err = Some(classified.err);
+                }
+            }
+            Err(e) => {
+                last_chunk_err = Some(anyhow::anyhow!("HTTP request error: {}", e));
+            }
+        }
+
+        if attempt < max_retries {
+            let wait_secs = retry_after_wait
+                .unwrap_or_else(|| (1u64 << attempt.min(4)).min(20))
+                .min(20);
+            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+            if let Ok(s) = fetch_session_status(&clients, &base_trimmed, &api_key, &session_id).await
+                && (s.file_id.is_some()
+                    || s.uploaded_bytes >= start + len as u64
+                    || s.received_ahead.contains(&start)
+                    || (file_size > 0 && s.uploaded_bytes >= file_size))
+            {
+                return Ok((start, len, MuxChunkOutcome::CompletedByResync(s)));
+            }
+        }
+    }
+
+    Err(last_chunk_err.unwrap_or_else(|| {
+        anyhow::Error::new(MuxFailoverError {
+            code: "MUX_UPLOAD_FAILED".to_string(),
+            message: format!("Chunk upload MUX gagal di offset {}", start),
+            is_quota: false,
+            is_auth: false,
+        })
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_mux_chunks_concurrent(
+    clients: &HttpClients,
+    base_trimmed: &str,
+    api_key: &str,
+    session_id: &str,
+    file_path: &Path,
+    file_size: u64,
+    chunk_size: u64,
+    mut confirmed: u64,
+    mut ahead_set: HashSet<u64>,
+    max_chunks_ahead: u64,
+    max_retries: u32,
+    state_path: &Path,
+    key_tag: &str,
+    pb: Option<&ProgressBar>,
+) -> anyhow::Result<Option<(String, Option<DistributionStartData>)>> {
+    let mtime = ResumableUploadState::file_modified_secs(file_path);
+    let mut window = max_chunks_ahead;
+    let mut forced_sequential = false;
+    let mut first_reply_seen = confirmed > 0;
+    let mut in_flight: HashSet<u64> = HashSet::new();
+    let mut join_set: JoinSet<anyhow::Result<(u64, usize, MuxChunkOutcome)>> = JoinSet::new();
+
+    advance_confirmed_prefix(&mut confirmed, &mut ahead_set, chunk_size, file_size);
+    let tracker = MuxChunkProgressTracker::new(
+        pb.cloned(),
+        compute_progress_base(confirmed, &ahead_set, chunk_size, file_size),
+        file_size,
+    );
+    let mut last_saved_confirmed = confirmed;
+
+    loop {
+        let parallel =
+            first_reply_seen && !forced_sequential && window >= 1 && confirmed % chunk_size == 0;
+        while let Some(start) = next_mux_chunk_start(
+            confirmed,
+            file_size,
+            chunk_size,
+            window,
+            parallel,
+            &ahead_set,
+            &in_flight,
+        ) {
+            let len = chunk_size.min(file_size - start) as usize;
+            in_flight.insert(start);
+            tracker.set_lane_sent(start, 0);
+            let fut = upload_single_mux_chunk_with_retries(
+                clients.clone(),
+                base_trimmed.to_string(),
+                api_key.to_string(),
+                session_id.to_string(),
+                file_path.to_path_buf(),
+                file_size,
+                start,
+                len,
+                max_retries,
+                tracker.clone(),
+            );
+            join_set.spawn(fut);
+            if !first_reply_seen {
+                break;
+            }
+        }
+
+        if in_flight.is_empty() {
+            let s = fetch_session_status(clients, base_trimmed, api_key, session_id).await?;
+            confirmed = s.uploaded_bytes;
+            ahead_set = s.received_ahead.into_iter().collect();
+            advance_confirmed_prefix(&mut confirmed, &mut ahead_set, chunk_size, file_size);
+            if let Some(w) = s.max_chunks_ahead {
+                window = w;
+            }
+            if let Some(fid) = s.file_id {
+                return Ok(Some((fid, s.distribution)));
+            }
+            if s.finalizable || confirmed >= file_size {
+                return Ok(None);
+            }
+            tracker.reset_base(compute_progress_base(
+                confirmed,
+                &ahead_set,
+                chunk_size,
+                file_size,
+            ));
+            continue;
+        }
+
+        let Some(joined) = join_set.join_next().await else {
+            break;
+        };
+        let (start, len, outcome) = joined.map_err(|je| {
+            anyhow::anyhow!("Task chunk upload MUX terhenti: {}", je)
+        })??;
+        in_flight.remove(&start);
+        first_reply_seen = true;
+
+        match outcome {
+            MuxChunkOutcome::Reply(data) => {
+                if let Some(w) = data.max_chunks_ahead {
+                    window = w;
+                }
+                if let Some(fid) = data.file_id {
+                    return Ok(Some((fid, data.distribution)));
+                }
+                let prev_confirmed = confirmed;
+                confirmed = confirmed.max(data.uploaded_bytes);
+                for o in data.received_ahead {
+                    if o >= confirmed {
+                        ahead_set.insert(o);
+                    }
+                }
+                if start == prev_confirmed && confirmed == prev_confirmed {
+                    confirmed = confirmed.max(start + len as u64);
+                } else if start >= confirmed {
+                    ahead_set.insert(start);
+                }
+                advance_confirmed_prefix(&mut confirmed, &mut ahead_set, chunk_size, file_size);
+                ahead_set.retain(|&o| o >= confirmed);
+                tracker.finish_lane_and_set_base(
+                    start,
+                    compute_progress_base(confirmed, &ahead_set, chunk_size, file_size),
+                );
+            }
+            MuxChunkOutcome::CompletedByResync(s) => {
+                if let Some(fid) = s.file_id {
+                    return Ok(Some((fid, s.distribution)));
+                }
+                confirmed = confirmed.max(s.uploaded_bytes);
+                for o in s.received_ahead {
+                    if o >= confirmed {
+                        ahead_set.insert(o);
+                    }
+                }
+                if start >= confirmed {
+                    ahead_set.insert(start);
+                }
+                advance_confirmed_prefix(&mut confirmed, &mut ahead_set, chunk_size, file_size);
+                ahead_set.retain(|&o| o >= confirmed);
+                tracker.finish_lane_and_set_base(
+                    start,
+                    compute_progress_base(confirmed, &ahead_set, chunk_size, file_size),
+                );
+            }
+            MuxChunkOutcome::NoDataAdvanced => {
+                if start >= confirmed {
+                    ahead_set.insert(start);
+                }
+                advance_confirmed_prefix(&mut confirmed, &mut ahead_set, chunk_size, file_size);
+                ahead_set.retain(|&o| o >= confirmed);
+                tracker.finish_lane_and_set_base(
+                    start,
+                    compute_progress_base(confirmed, &ahead_set, chunk_size, file_size),
+                );
+            }
+            MuxChunkOutcome::Resync(code) => {
+                if code != "CHUNK_OFFSET_CONFLICT" {
+                    forced_sequential = true;
+                }
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                in_flight.clear();
+                let s = fetch_session_status(clients, base_trimmed, api_key, session_id).await?;
+                if let Some(fid) = s.file_id {
+                    return Ok(Some((fid, s.distribution)));
+                }
+                confirmed = s.uploaded_bytes;
+                ahead_set = s.received_ahead.into_iter().collect();
+                if let Some(w) = s.max_chunks_ahead {
+                    window = w;
+                }
+                advance_confirmed_prefix(&mut confirmed, &mut ahead_set, chunk_size, file_size);
+                ahead_set.retain(|&o| o >= confirmed);
+                tracker.reset_base(compute_progress_base(
+                    confirmed,
+                    &ahead_set,
+                    chunk_size,
+                    file_size,
+                ));
+            }
+        }
+
+        if confirmed > last_saved_confirmed {
+            last_saved_confirmed = confirmed;
+            let st = ResumableUploadState {
+                provider: "mirroruploadx".to_string(),
+                file_path: file_path.to_string_lossy().to_string(),
+                file_size,
+                file_modified_secs: mtime,
+                session_uri: format!("{}/api/v1/upload-sessions/{}", base_trimmed, session_id),
+                bytes_uploaded: confirmed.min(file_size),
+                folder_id: Some(key_tag.to_string()),
+            };
+            let _ = st.save(state_path);
+        }
+
+        if confirmed >= file_size && in_flight.is_empty() {
+            return Ok(None);
+        }
+    }
+
+    Ok(None)
 }
 
 async fn create_upload_session(
@@ -1648,21 +2186,58 @@ async fn complete_upload_session(
     session_id: &str,
 ) -> anyhow::Result<SessionStatusData> {
     let url = format!("{}/api/v1/upload-sessions/{}/complete", api_base, session_id);
-    let resp = clients
-        .control
-        .post(&url)
-        .header("x-api-key", api_key)
-        .send()
-        .await?;
-    let status = resp.status();
-    let text = resp.text().await?;
-    if !status.is_success() {
-        anyhow::bail!("POST complete HTTP {}: {}", status, text);
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for attempt in 1..=4u32 {
+        match clients
+            .control
+            .post(&url)
+            .header("x-api-key", api_key)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                let retry_after = parse_retry_after(resp.headers());
+                let text = resp.text().await.unwrap_or_default();
+                if status.is_success() {
+                    let parsed: MuxEnvelope<SessionStatusData> = serde_json::from_str(&text)?;
+                    return parsed
+                        .data
+                        .ok_or_else(|| anyhow::anyhow!("MUX complete data kosong"));
+                }
+                let err_body = parse_mux_error_envelope(&text, status);
+                let classified = classify_mux_error(status, &err_body, retry_after);
+                if !classified.retryable || attempt >= 4 {
+                    return Err(classified.err);
+                }
+                last_err = Some(classified.err);
+            }
+            Err(e) => {
+                last_err = Some(anyhow::anyhow!("POST complete error: {}", e));
+                if attempt >= 4 {
+                    break;
+                }
+            }
+        }
+
+        let wait_secs = (1u64 << attempt.min(3)).min(15);
+        tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+        if let Ok(s) = fetch_session_status(clients, api_base, api_key, session_id).await
+            && s.file_id.is_some()
+        {
+            return Ok(s);
+        }
     }
-    let parsed: MuxEnvelope<SessionStatusData> = serde_json::from_str(&text)?;
-    parsed
-        .data
-        .ok_or_else(|| anyhow::anyhow!("MUX complete data kosong"))
+
+    Err(last_err.unwrap_or_else(|| {
+        anyhow::Error::new(MuxFailoverError {
+            code: "MUX_COMPLETE_FAILED".to_string(),
+            message: "Gagal menyelesaikan sesi upload MirrorUploadX".to_string(),
+            is_quota: false,
+            is_auth: false,
+        })
+    }))
 }
 
 fn is_session_dead(status: &str) -> bool {
