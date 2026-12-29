@@ -570,7 +570,7 @@ async fn test_server_chains_mux_dedup_and_gdplayer_last_resort() {
         ("earnvids".to_string(), mk(MirrorHostStatus::Failed, None)),
         ("voe".to_string(), mk(MirrorHostStatus::Success, Some("https://voe.sx/e/VOE_MIR"))),
     ]);
-    let mut used_s6 = HashSet::from(["vidara".to_string(), "streamorigin".to_string()]);
+    let mut used_s6 = HashSet::from(["vidara".to_string(), "byse".to_string(), "streamorigin".to_string()]);
     let mut att_s6 = HashSet::new();
     let s6_voe = resolve_server_with_chain(
         "Server 6", SERVER_6_MUX_CHAIN, &clients, &cfg, &mp, &media_file, "Episode.mkv", 15, false,
@@ -578,14 +578,14 @@ async fn test_server_chains_mux_dedup_and_gdplayer_last_resort() {
     ).await;
     assert_eq!(s6_voe.server, Some(("voe".to_string(), "https://voe.sx/e/VOE_MIR".to_string())));
 
-    // MKV Servers 4 -> 5 -> 6 deduplication: Vidara -> Stream Origin -> Byse
+    // MKV Servers 4 -> 5 -> 6 deduplication: Byse -> Stream Origin -> Vidara
     let mut mkv_used = HashSet::new();
     let mut mkv_attempted = HashSet::new();
     let s4_mux = resolve_server_with_chain(
         "Server 4", SERVER_4_MUX_CHAIN, &clients, &cfg, &mp, &media_file, "Episode.mkv", 15, false,
         &hosts_all_ok, None, &mut mkv_used, &mut mkv_attempted, &mut warnings,
     ).await;
-    assert_eq!(s4_mux.server, Some(("vidara".to_string(), "https://vidaraa.cc/e/VID1".to_string())));
+    assert_eq!(s4_mux.server, Some(("byse".to_string(), "https://bysewihe.com/e/BYSE1".to_string())));
 
     let s5_mux = resolve_server_with_chain(
         "Server 5", SERVER_5_MUX_CHAIN, &clients, &cfg, &mp, &media_file, "Episode.mkv", 15, false,
@@ -597,7 +597,7 @@ async fn test_server_chains_mux_dedup_and_gdplayer_last_resort() {
         "Server 6", SERVER_6_MUX_CHAIN, &clients, &cfg, &mp, &media_file, "Episode.mkv", 15, false,
         &hosts_all_ok, None, &mut mkv_used, &mut mkv_attempted, &mut warnings,
     ).await;
-    assert_eq!(s6_mux.server, Some(("byse".to_string(), "https://bysewihe.com/e/BYSE1".to_string())));
+    assert_eq!(s6_mux.server, Some(("vidara".to_string(), "https://vidaraa.cc/e/VID1".to_string())));
 
     srv.abort();
 }
@@ -753,6 +753,42 @@ async fn test_episode_and_batch_download_link_order_and_backfill_sort() {
     sort_download_links(&mut batch_mux_links);
     let batch_mux_names: Vec<&str> = batch_mux_links.iter().map(|i| i.provider.as_str()).collect();
     assert_eq!(batch_mux_names, vec!["Mirror", "Acefile", "FilePress", "GDShare"]);
+
+    // 2c. Episode/Batch with MirrorUploadX Pixeldrain produces canonical order:
+    // Mirror -> Pixeldrain -> Acefile -> FilePress -> GDShare
+    let mut px_links = vec![
+        DownloadLinkItem {
+            provider: "GDShare".to_string(),
+            url: "https://gdshare.org/file/g1".to_string(),
+            raw_url: "https://gdshare.org/file/g1".to_string(),
+        },
+        DownloadLinkItem {
+            provider: "Acefile".to_string(),
+            url: "https://acefile.co/f/a1".to_string(),
+            raw_url: "https://acefile.co/f/a1".to_string(),
+        },
+        DownloadLinkItem {
+            provider: "Pixeldrain".to_string(),
+            url: "https://ouo.io/px1".to_string(),
+            raw_url: "https://pixeldrain.com/u/px1".to_string(),
+        },
+        DownloadLinkItem {
+            provider: "FilePress".to_string(),
+            url: "https://filebee.live/file/fp1".to_string(),
+            raw_url: "https://filebee.live/file/fp1".to_string(),
+        },
+        DownloadLinkItem {
+            provider: "Mirror".to_string(),
+            url: "https://mirroruploadx.com/f/m1".to_string(),
+            raw_url: "https://mirroruploadx.com/f/m1".to_string(),
+        },
+    ];
+    sort_download_links(&mut px_links);
+    let px_names: Vec<&str> = px_links.iter().map(|i| i.provider.as_str()).collect();
+    assert_eq!(
+        px_names,
+        vec!["Mirror", "Pixeldrain", "Acefile", "FilePress", "GDShare"]
+    );
 
     // 3. Backfill inserts missing Acefile into exact canonical position
     let mut manifest = EpisodeManifest {
@@ -1396,7 +1432,7 @@ async fn test_mirroruploadx_resumable_polling_rescue_6_server_episode_and_failov
     );
     assert!(!stem.contains("MUXMP4"));
 
-    // MP4 gets Server 1 (byse) & Server 2 (vidara rescued via Mirrored.to!); MKV gets Server 4 (vidara), Server 5 (streamorigin), Server 6 (byse)
+    // MP4 gets Server 1 (byse) & Server 2 (vidara rescued via Mirrored.to!); MKV gets Server 4 (byse), Server 5 (streamorigin), Server 6 (vidara)
     assert_eq!(res.manifest.streaming_servers.len(), 5);
     assert_eq!(res.manifest.streaming_servers[0].server, "Server 1");
     assert_eq!(res.manifest.streaming_servers[0].provider, "byse");
@@ -1405,14 +1441,14 @@ async fn test_mirroruploadx_resumable_polling_rescue_6_server_episode_and_failov
     assert_eq!(res.manifest.streaming_servers[1].provider, "vidara");
     assert_eq!(res.manifest.streaming_servers[1].url, "https://vidaraa.cc/e/RESCUED_VID_MP4");
     assert_eq!(res.manifest.streaming_servers[2].server, "Server 4");
-    assert_eq!(res.manifest.streaming_servers[2].provider, "vidara");
-    assert_eq!(res.manifest.streaming_servers[2].url, "https://vidara.so/e/MUXVIDMKV");
+    assert_eq!(res.manifest.streaming_servers[2].provider, "byse");
+    assert_eq!(res.manifest.streaming_servers[2].url, "https://bysewihe.com/e/MUXBYSEMKV");
     assert_eq!(res.manifest.streaming_servers[3].server, "Server 5");
     assert_eq!(res.manifest.streaming_servers[3].provider, "streamorigin");
     assert_eq!(res.manifest.streaming_servers[3].url, "https://embedorigin.cc/e/MUXSOMKV");
     assert_eq!(res.manifest.streaming_servers[4].server, "Server 6");
-    assert_eq!(res.manifest.streaming_servers[4].provider, "byse");
-    assert_eq!(res.manifest.streaming_servers[4].url, "https://bysewihe.com/e/MUXBYSEMKV");
+    assert_eq!(res.manifest.streaming_servers[4].provider, "vidara");
+    assert_eq!(res.manifest.streaming_servers[4].url, "https://vidara.so/e/MUXVIDMKV");
 
     assert_eq!(res.manifest.download_links.len(), 2);
     assert_eq!(res.manifest.download_links[0].format, "Mkv");
@@ -2372,6 +2408,304 @@ async fn test_mux_dashboard_top2_duplicate_detection_and_partial_reuse() {
     )
     .await;
     assert!(plan_skip.skip_entire_episode);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_server_1_4_byse_mirrored_rescue_large_file_skip_and_pixeldrain_ouo() {
+    use jinwoo_uploader::providers::mirrored::{
+        MirrorPollOptions, MirrorPollPlan, poll_and_extract_mirror_links_with_options,
+    };
+    use jinwoo_uploader::providers::ouo::shorten_url_with_base;
+    use std::time::{Duration, Instant};
+
+    let guard = TempDirGuard::new("jinwoo_byse_rescue_pixeldrain");
+    let uid_tag = guard
+        .0
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("px")
+        .replace('_', "");
+    let mkv_path = guard.0.join(format!(
+        "JinwooStream_BYSE_{}_01_1080p_DubJP_SubID.mkv",
+        uid_tag
+    ));
+    let mp4_path = guard.0.join(format!(
+        "JinwooStream_BYSE_{}_01_1080p_DubJP_SubID.mp4",
+        uid_tag
+    ));
+    std::fs::write(&mkv_path, vec![0x44u8; 64]).unwrap();
+    std::fs::write(&mp4_path, vec![0x55u8; 64]).unwrap();
+    let hist_path = guard.0.join("hist.json");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{}", addr);
+    let base_srv = base.clone();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let b = base_srv.clone();
+            tokio::spawn(async move {
+                let (first_line, _headers, body_bytes) = read_http_request(&mut stream).await;
+                let body_str = String::from_utf8_lossy(&body_bytes);
+                let resp = if first_line.starts_with("POST /api/v1/upload-sessions")
+                    && !first_line.contains("/complete")
+                {
+                    let sid = if body_str.contains(".mkv\"") {
+                        "sess_b_mkv"
+                    } else {
+                        "sess_b_mp4"
+                    };
+                    http_json(
+                        "200 OK",
+                        &format!(
+                            r#"{{"success":true,"data":{{"sessionId":"{}","chunkSize":5242880,"uploadedBytes":0,"maxChunksAhead":2,"receivedAhead":[],"status":"open"}}}}"#,
+                            sid
+                        ),
+                    )
+                } else if first_line.starts_with("PATCH /api/v1/upload-sessions/") {
+                    http_json("200 OK", r#"{"success":true,"data":{"chunkIndex":0,"status":"uploaded"}}"#)
+                } else if first_line.contains("/complete") {
+                    let (fid, jid, slug) = if first_line.contains("sess_b_mkv") {
+                        ("fb_mkv", "job_b_mkv", "SHBMKV")
+                    } else {
+                        ("fb_mp4", "job_b_mp4", "SHBMP4")
+                    };
+                    http_json(
+                        "200 OK",
+                        &format!(
+                            r#"{{"success":true,"data":{{"fileId":"{}","status":"completed","distribution":{{"started":true,"uploadJobId":"{}","shareSlug":"{}"}}}}}}"#,
+                            fid, jid, slug
+                        ),
+                    )
+                } else if first_line.starts_with("GET /api/v1/mirror-tasks/job_b_mkv") {
+                    http_json(
+                        "200 OK",
+                        &format!(
+                            r#"{{"success":true,"data":{{"uploadJobId":"job_b_mkv","status":"completed","terminal":true,"shareUrl":"https://mirroruploadx.com/f/BMKV","tasks":[
+                                {{"providerSlug":"byse-sx","status":"failed","errorCode":"UPSTREAM_ERR"}},
+                                {{"providerSlug":"vidara","status":"succeeded","mirrorUrl":"https://vidara.so/e/BMKV_VID"}},
+                                {{"providerSlug":"streamorigin","status":"succeeded","mirrorUrl":"https://embedorigin.cc/e/BMKV_SO"}},
+                                {{"providerSlug":"earnvids","status":"succeeded","mirrorUrl":"https://morencius.com/file/BMKV_EV"}},
+                                {{"providerSlug":"pixeldrain","status":"succeeded","mirrorUrl":"https://pixeldrain.com/u/PX_MKV"}},
+                                {{"providerSlug":"google-drive","status":"succeeded","mirrorUrl":"https://drive.google.com/file/d/1ByseMkvDrive/view"}},
+                                {{"providerSlug":"mirroredto","status":"succeeded","mirrorUrl":"{}/files/RESCUEMKV/ep.mkv_links"}}
+                            ]}}}}"#,
+                            b
+                        ),
+                    )
+                } else if first_line.starts_with("GET /api/v1/mirror-tasks/job_b_mp4") {
+                    http_json(
+                        "200 OK",
+                        &format!(
+                            r#"{{"success":true,"data":{{"uploadJobId":"job_b_mp4","status":"completed","terminal":true,"shareUrl":"https://mirroruploadx.com/f/BMP4","tasks":[
+                                {{"providerSlug":"byse-sx","status":"failed","errorCode":"UPSTREAM_ERR"}},
+                                {{"providerSlug":"vidara","status":"succeeded","mirrorUrl":"https://vidara.so/e/BMP4_VID"}},
+                                {{"providerSlug":"streamorigin","status":"succeeded","mirrorUrl":"https://embedorigin.cc/e/BMP4_SO"}},
+                                {{"providerSlug":"pixeldrain","status":"succeeded","mirrorUrl":"https://pixeldrain.com/u/PX_MP4"}},
+                                {{"providerSlug":"google-drive","status":"succeeded","mirrorUrl":"https://drive.google.com/file/d/1ByseMp4Drive/view"}},
+                                {{"providerSlug":"mirroredto","status":"succeeded","mirrorUrl":"{}/files/RESCUEMP4B/ep.mp4_links"}}
+                            ]}}}}"#,
+                            b
+                        ),
+                    )
+                } else if first_line.starts_with("GET /files/RESCUEMKV/ep.mkv_links") {
+                    let html = format!(r#"<a id="download-link" href="{}/files/RESCUEMKV/?h=1">dl</a>"#, b);
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", html.len(), html).into_bytes()
+                } else if first_line.starts_with("GET /files/RESCUEMKV/?h=1") {
+                    let html = r#"<script>ajaxRequest.open("GET", "/mirstats.php?uid=RESCUEMKV", true);</script>"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", html.len(), html).into_bytes()
+                } else if first_line.starts_with("GET /mirstats.php?uid=RESCUEMKV") {
+                    let html = r#"<div id="done">1</div><table><tbody>
+                        <tr><td data-label="Host"><img alt="ByseSx"/></td><td data-label="File Link"><a href="/getlink/RESCUEMKV/1">dl</a></td><td data-label="Upload Status"><span class="id_Success">Success</span></td></tr>
+                    </tbody></table>"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", html.len(), html).into_bytes()
+                } else if first_line.starts_with("GET /getlink/RESCUEMKV/1") {
+                    let html = r#"<div class="highlight"><a href="https://byse.sx/d/RESCUED_BYSE_MKV">Go</a></div>"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", html.len(), html).into_bytes()
+                } else if first_line.starts_with("GET /files/RESCUEMP4B/ep.mp4_links") {
+                    let html = format!(r#"<a id="download-link" href="{}/files/RESCUEMP4B/?h=1">dl</a>"#, b);
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", html.len(), html).into_bytes()
+                } else if first_line.starts_with("GET /files/RESCUEMP4B/?h=1") {
+                    let html = r#"<script>ajaxRequest.open("GET", "/mirstats.php?uid=RESCUEMP4B", true);</script>"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", html.len(), html).into_bytes()
+                } else if first_line.starts_with("GET /mirstats.php?uid=RESCUEMP4B") {
+                    let html = r#"<div id="done">1</div><table><tbody>
+                        <tr><td data-label="Host"><img alt="ByseSx"/></td><td data-label="File Link"><a href="/getlink/RESCUEMP4B/1">dl</a></td><td data-label="Upload Status"><span class="id_Success">Success</span></td></tr>
+                    </tbody></table>"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", html.len(), html).into_bytes()
+                } else if first_line.starts_with("GET /getlink/RESCUEMP4B/1") {
+                    let html = r#"<div class="highlight"><a href="https://byse.sx/d/RESCUED_BYSE_MP4">Go</a></div>"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", html.len(), html).into_bytes()
+                } else if first_line.starts_with("GET /files/LARGE500/large.mkv_links") {
+                    let html = format!(r#"<a id="download-link" href="{}/files/LARGE500/?h=1">dl</a>"#, b);
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", html.len(), html).into_bytes()
+                } else if first_line.starts_with("GET /files/LARGE500/?h=1") {
+                    let html = r#"<script>ajaxRequest.open("GET", "/mirstats.php?uid=LARGE500", true);</script>"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", html.len(), html).into_bytes()
+                } else if first_line.starts_with("GET /mirstats.php?uid=LARGE500") {
+                    // Mirrored.to still processing (`done=0`) and has NO ByseSx row (> 500 MB limit).
+                    let html = r#"<div id="done">0</div><table><tbody>
+                        <tr><td data-label="Host"><img alt="VidaraSo"/></td><td data-label="File Link"><a href="/getlink/LARGE500/1">dl</a></td><td data-label="Upload Status"><span class="id_Success">Success</span></td></tr>
+                        <tr><td data-label="Host"><img alt="FilemoonSx"/></td><td data-label="File Link"></td><td data-label="Upload Status"><span class="id_Pending">Pending</span></td></tr>
+                    </tbody></table>"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", html.len(), html).into_bytes()
+                } else if first_line.starts_with("GET /getlink/LARGE500/1") {
+                    let html = r#"<div class="highlight"><a href="https://vidara.so/e/LARGE_VID">Go</a></div>"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", html.len(), html).into_bytes()
+                } else if first_line.starts_with("POST /api/v1/file/add") {
+                    http_json("200 OK", r#"{"status":true,"data":{"_id":"fpB1","name":"ep","size":"64"}}"#)
+                } else if first_line.starts_with("POST /ace") {
+                    http_json("200 OK", r#"{"error":0,"link":"https://acefile.co/f/b1/ok"}"#)
+                } else if first_line.starts_with("POST /api/file") {
+                    http_json("200 OK", r#"{"status":"ok","data":{"slug":"gdb1","url":"https://gdshare.org/file/gdb1"}}"#)
+                } else if first_line.starts_with("GET /api/ouokey?s=") {
+                    let body = "https://ouo.io/PX_SHORT";
+                    format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).into_bytes()
+                } else {
+                    http_json("404 Not Found", r#"{}"#)
+                };
+                let _ = stream.write_all(&resp).await;
+            });
+        }
+    });
+
+    let mut cfg = AppConfig::default();
+    cfg.loaded_config_path = Some(guard.0.join("nonexistent_test_cfg.json"));
+    cfg.upload_settings.force_ipv4 = false;
+    cfg.upload_settings.mux_poll_interval_secs = 1;
+    cfg.upload_settings.mux_poll_timeout_secs = 30;
+    cfg.upload_settings.mirrored_poll_interval_secs = 1;
+    cfg.upload_settings.mirrored_poll_timeout_secs = 120;
+    cfg.set_key("MirrorUploadX", "mux_primary_test");
+    cfg.set_key("MirrorUploadXApiBase", &base);
+    cfg.set_key("MirroredBaseUrl", &base);
+    cfg.set_key("FilePress", "fp_key");
+    cfg.set_key("FilePressBaseUrl", &base);
+    cfg.set_key("AcefileRemoteEndpoint", &format!("{}/ace", base));
+    cfg.set_key("GDShareBaseUrl", &base);
+    cfg.web_sessions.acefile_cookie = "ps_sess=ACE; ace_csrf=CSRF".to_string();
+
+    let clients = HttpClients::new_no_proxy(&cfg.upload_settings).unwrap();
+
+    // 1. Server 1 (MP4) & Server 4 (MKV) both rescue Byse from Mirrored.to + Pixeldrain sits at row #2
+    let res = run_episode_workflow_interactive_with_clients(
+        &clients,
+        &mut cfg,
+        EpisodeJobInput {
+            mp4_path: Some(mp4_path),
+            mkv_path: Some(mkv_path.clone()),
+            title_override: None,
+            allow_interactive_fallback: false,
+        },
+        &hist_path,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.manifest.streaming_servers.len(), 5);
+    assert_eq!(res.manifest.streaming_servers[0].server, "Server 1");
+    assert_eq!(res.manifest.streaming_servers[0].provider, "byse");
+    assert_eq!(res.manifest.streaming_servers[0].url, "https://bysewihe.com/e/RESCUED_BYSE_MP4");
+    assert_eq!(res.manifest.streaming_servers[1].server, "Server 2");
+    assert_eq!(res.manifest.streaming_servers[1].provider, "vidara");
+    assert_eq!(res.manifest.streaming_servers[2].server, "Server 4");
+    assert_eq!(res.manifest.streaming_servers[2].provider, "byse");
+    assert_eq!(res.manifest.streaming_servers[2].url, "https://bysewihe.com/e/RESCUED_BYSE_MKV");
+    assert_eq!(res.manifest.streaming_servers[3].server, "Server 5");
+    assert_eq!(res.manifest.streaming_servers[3].provider, "streamorigin");
+    assert_eq!(res.manifest.streaming_servers[4].server, "Server 6");
+    assert_eq!(res.manifest.streaming_servers[4].provider, "vidara");
+
+    assert_eq!(res.manifest.download_links.len(), 2);
+    for (idx, expected_pd) in [
+        (0usize, "https://pixeldrain.com/u/PX_MKV"),
+        (1usize, "https://pixeldrain.com/u/PX_MP4"),
+    ] {
+        let names: Vec<&str> = res.manifest.download_links[idx]
+            .links
+            .iter()
+            .map(|l| l.provider.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["Mirror", "Pixeldrain", "Acefile", "FilePress", "GDShare"]
+        );
+        assert_eq!(res.manifest.download_links[idx].links[1].raw_url, expected_pd);
+    }
+
+    // Verify Pixeldrain link converts cleanly through Ouo.io shortener
+    let short_pd = shorten_url_with_base(
+        &clients,
+        &base,
+        "ouokey",
+        &res.manifest.download_links[0].links[1].raw_url,
+    )
+    .await
+    .unwrap();
+    assert_eq!(short_pd, "https://ouo.io/PX_SHORT");
+
+    // 2. > 500 MB file: if Mirrored.to table loaded without Byse row while done=0,
+    //    do NOT waste 120s — return immediately and fall back Server 4 to Vidara.
+    let large_plan = MirrorPollPlan {
+        server_priority: &["byse"],
+        expected_hosts: &["byse"],
+        download_host: None,
+    };
+    let large_opts = MirrorPollOptions {
+        max_timeout_override: Some(Duration::from_secs(120)),
+        poll_interval_override: Some(Duration::from_secs(1)),
+        treat_absent_after_table_load_as_failed: true,
+        ..MirrorPollOptions::default()
+    };
+    let t0 = Instant::now();
+    let large_hosts = poll_and_extract_mirror_links_with_options(
+        &clients,
+        &cfg,
+        &base,
+        &format!("{}/files/LARGE500/large.mkv_links", base),
+        &large_plan,
+        &large_opts,
+    )
+    .await
+    .unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "Must stop immediately when > 500 MB Byse is absent from Mirrored.to table, took {:?}",
+        t0.elapsed()
+    );
+    assert!(!large_hosts.contains_key("byse"));
+
+    let mp = MultiProgress::new();
+    let mut used_large = HashSet::new();
+    let mut att_large = HashSet::new();
+    let mut w_large = Vec::new();
+    let s4_fallback = resolve_server_with_chain(
+        "Server 4",
+        SERVER_4_MUX_CHAIN,
+        &clients,
+        &cfg,
+        &mp,
+        &mkv_path,
+        "Large.mkv",
+        600 * 1024 * 1024,
+        false,
+        &large_hosts,
+        None,
+        &mut used_large,
+        &mut att_large,
+        &mut w_large,
+    )
+    .await;
+    assert_eq!(
+        s4_fallback.server,
+        Some(("vidara".to_string(), "https://vidara.so/e/LARGE_VID".to_string()))
+    );
 
     srv.abort();
 }

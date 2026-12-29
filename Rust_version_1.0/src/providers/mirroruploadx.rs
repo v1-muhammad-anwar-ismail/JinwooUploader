@@ -1520,10 +1520,22 @@ fn is_mux_poll_satisfied(
         return false;
     }
 
-    // 2. For Episode MP4/MKV: require enough streaming hosts (`3` MKV / `2` MP4).
-    //    If `vidara` fails (`provider_unavailable` / `failed`) or stalls > 40s while enough fallback
-    //    streams already succeeded, finish immediately instead of blocking 180s-200s+ on Vidara / Mirrored.to.
+    // 2. For Episode MP4/MKV:
+    //    - Server 1 (MP4) & Server 4 (MKV) prioritize `byse-sx`. Wait up to 120s for `byse-sx`
+    //      while it is still Pending/Retrying; stop waiting immediately once `byse` succeeds, fails,
+    //      or was omitted (e.g. maintenance).
+    //    - Require enough streaming hosts (`3` MKV / `2` MP4).
+    //    - If `byse` or `vidara` did not succeed (`byse` settled as Failed, or `vidara` missing), allow
+    //      up to 60s for `mirroredto` when requested (`<= 1 GiB`) so Stage 2 can rescue from Mirrored.to.
     if matches!(role, MuxRole::Mp4 | MuxRole::Mkv) {
+        if want("byse-sx")
+            && elapsed < Duration::from_secs(120)
+            && !is_settled_or_omitted(hosts, "byse")
+        {
+            return false;
+        }
+
+        let byse_ok = hosts.get("byse").map(|e| &e.status) == Some(&MirrorHostStatus::Success);
         let needed_streams = mux_needed_streams(role);
         let stream_ok_count = MUX_STREAM_HOSTS
             .iter()
@@ -1545,17 +1557,27 @@ fn is_mux_poll_satisfied(
 
             let vidara_ok = hosts.get("vidara").map(|e| &e.status) == Some(&MirrorHostStatus::Success);
             if want("mirroredto")
-                && !vidara_ok
+                && (!vidara_ok || (!byse_ok && hosts.contains_key("byse")))
                 && !is_settled_or_omitted(hosts, "mirroredto")
                 && elapsed < Duration::from_secs(60)
             {
                 return false;
             }
-        } else if elapsed < Duration::from_secs(40) {
-            for slug in ["byse-sx", "vidara", "streamorigin"] {
-                if want(slug) && !is_settled_or_omitted(hosts, &normalize_mux_slug(slug)) {
-                    return false;
+        } else {
+            if elapsed < Duration::from_secs(40) {
+                for slug in ["vidara", "streamorigin"] {
+                    if want(slug) && !is_settled_or_omitted(hosts, &normalize_mux_slug(slug)) {
+                        return false;
+                    }
                 }
+            }
+            if !byse_ok
+                && hosts.contains_key("byse")
+                && want("mirroredto")
+                && !is_settled_or_omitted(hosts, "mirroredto")
+                && elapsed < Duration::from_secs(60)
+            {
+                return false;
             }
         }
     } else {
@@ -1565,8 +1587,14 @@ fn is_mux_poll_satisfied(
         }
     }
 
-    // 3. Give remaining hosts (secondary streams & download hosts like freedl/megaup/filester) up to 25s
-    //    before continuing; MirrorUploadX keeps updating https://mirroruploadx.com/f/<slug> on its backend.
+    // 3. Wait up to 45s for `pixeldrain` (Download Link #2) if still Pending,
+    //    and give remaining hosts up to 25s before continuing.
+    if want("pixeldrain")
+        && elapsed < Duration::from_secs(45)
+        && !is_settled_or_omitted(hosts, "pixeldrain")
+    {
+        return false;
+    }
     if elapsed < Duration::from_secs(25) {
         for slug in requested_slugs {
             if !is_settled_or_omitted(hosts, &normalize_mux_slug(slug)) {
@@ -2423,6 +2451,87 @@ mod tests {
             MuxRole::Mkv,
             &slugs,
             Duration::from_secs(26)
+        ));
+    }
+
+    #[test]
+    fn test_mux_poll_satisfied_waits_120s_for_byse_and_45s_for_pixeldrain() {
+        let slugs = provider_slugs_for_role(MuxRole::Mp4, 400 * 1024 * 1024);
+        assert!(slugs.contains(&"pixeldrain"));
+
+        // Case A: Byse still Pending while other streams & gdrive & pixeldrain are Success -> wait up to 120s
+        let hosts_byse_pending = HashMap::from([
+            ("byse".to_string(), mk_entry(MirrorHostStatus::Pending)),
+            ("vidara".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("streamorigin".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("earnvids".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("pixeldrain".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("googledrive".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("mirroredto".to_string(), mk_entry(MirrorHostStatus::Success)),
+        ]);
+        assert!(!is_mux_poll_satisfied(
+            &hosts_byse_pending,
+            MuxRole::Mp4,
+            &slugs,
+            Duration::from_secs(60)
+        ));
+        assert!(!is_mux_poll_satisfied(
+            &hosts_byse_pending,
+            MuxRole::Mp4,
+            &slugs,
+            Duration::from_secs(119)
+        ));
+        assert!(is_mux_poll_satisfied(
+            &hosts_byse_pending,
+            MuxRole::Mp4,
+            &slugs,
+            Duration::from_secs(120)
+        ));
+
+        // Case B: Byse failed on MirrorUploadX -> keep waiting up to 60s for Mirrored.to so Byse rescue can check it
+        let hosts_byse_failed_mirrored_pending = HashMap::from([
+            ("byse".to_string(), mk_entry(MirrorHostStatus::Failed)),
+            ("vidara".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("streamorigin".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("earnvids".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("pixeldrain".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("googledrive".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("mirroredto".to_string(), mk_entry(MirrorHostStatus::Pending)),
+        ]);
+        assert!(!is_mux_poll_satisfied(
+            &hosts_byse_failed_mirrored_pending,
+            MuxRole::Mp4,
+            &slugs,
+            Duration::from_secs(30)
+        ));
+        assert!(is_mux_poll_satisfied(
+            &hosts_byse_failed_mirrored_pending,
+            MuxRole::Mp4,
+            &slugs,
+            Duration::from_secs(60)
+        ));
+
+        // Case C: Byse & streams & gdrive ready, Pixeldrain still Pending -> wait up to 45s
+        let hosts_pixeldrain_pending = HashMap::from([
+            ("byse".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("vidara".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("streamorigin".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("earnvids".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("pixeldrain".to_string(), mk_entry(MirrorHostStatus::Pending)),
+            ("googledrive".to_string(), mk_entry(MirrorHostStatus::Success)),
+            ("mirroredto".to_string(), mk_entry(MirrorHostStatus::Success)),
+        ]);
+        assert!(!is_mux_poll_satisfied(
+            &hosts_pixeldrain_pending,
+            MuxRole::Mp4,
+            &slugs,
+            Duration::from_secs(40)
+        ));
+        assert!(is_mux_poll_satisfied(
+            &hosts_pixeldrain_pending,
+            MuxRole::Mp4,
+            &slugs,
+            Duration::from_secs(45)
         ));
     }
 }

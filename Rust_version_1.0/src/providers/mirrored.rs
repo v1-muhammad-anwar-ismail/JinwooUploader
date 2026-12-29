@@ -487,6 +487,10 @@ pub struct MirrorPollOptions {
     pub mkv_byse_fallback_after: Option<Duration>,
     pub max_timeout_override: Option<Duration>,
     pub poll_interval_override: Option<Duration>,
+    /// When `true` and the status table has already loaded (`!latest_parsed.is_empty()`),
+    /// an expected priority host missing from the table (e.g. `byse` for > 500 MB files)
+    /// is treated as absent/failed immediately instead of waiting for timeout.
+    pub treat_absent_after_table_load_as_failed: bool,
 }
 
 /// Evaluates whether the polling loop can stop early without waiting on reserve hosts like `voe`.
@@ -495,7 +499,13 @@ pub fn is_poll_plan_satisfied(
     done_flag: bool,
     plan: &MirrorPollPlan<'_>,
 ) -> bool {
-    is_poll_plan_satisfied_with_timing(latest_parsed, done_flag, plan, None, None)
+    is_poll_plan_satisfied_with_options(
+        latest_parsed,
+        done_flag,
+        plan,
+        &MirrorPollOptions::default(),
+        None,
+    )
 }
 
 /// Same as `is_poll_plan_satisfied`, additionally supporting MKV's time-bounded `Byse` grace switch
@@ -505,6 +515,20 @@ pub fn is_poll_plan_satisfied_with_timing(
     done_flag: bool,
     plan: &MirrorPollPlan<'_>,
     mkv_byse_fallback_after: Option<Duration>,
+    byse_ready_elapsed: Option<Duration>,
+) -> bool {
+    let opts = MirrorPollOptions {
+        mkv_byse_fallback_after,
+        ..MirrorPollOptions::default()
+    };
+    is_poll_plan_satisfied_with_options(latest_parsed, done_flag, plan, &opts, byse_ready_elapsed)
+}
+
+pub fn is_poll_plan_satisfied_with_options(
+    latest_parsed: &HashMap<String, MirrorHostEntry>,
+    done_flag: bool,
+    plan: &MirrorPollPlan<'_>,
+    options: &MirrorPollOptions,
     byse_ready_elapsed: Option<Duration>,
 ) -> bool {
     if done_flag {
@@ -531,7 +555,7 @@ pub fn is_poll_plan_satisfied_with_timing(
 
     // 1b. MKV rule: if Byse is Success and >= 30s elapsed while Vidara is still Pending/Retrying
     //     AND GoogleDrive is already Success, accept Byse immediately for Server 2.
-    if let (Some(grace), Some(elapsed)) = (mkv_byse_fallback_after, byse_ready_elapsed)
+    if let (Some(grace), Some(elapsed)) = (options.mkv_byse_fallback_after, byse_ready_elapsed)
         && elapsed >= grace
         && matches!(
             latest_parsed.get("googledrive"),
@@ -552,7 +576,7 @@ pub fn is_poll_plan_satisfied_with_timing(
     // 2. Walk streaming server priorities from highest to lowest:
     //    - If a host is Success: we already have the best streaming link -> done!
     //    - If an expected/present host is Pending/Retrying: wait for it before falling back!
-    //    - Only continue down to `voe` if all higher-priority hosts failed/absent.
+    //    - If absent after table load and `treat_absent_after_table_load_as_failed`: treat as failed.
     let mut saw_any_priority = false;
     for host in plan.server_priority {
         let is_expected = plan.expected_hosts.contains(host);
@@ -565,7 +589,13 @@ pub fn is_poll_plan_satisfied_with_timing(
                     MirrorHostStatus::Failed => continue,
                 }
             }
-            None if is_expected => return false,
+            None if is_expected => {
+                if options.treat_absent_after_table_load_as_failed {
+                    saw_any_priority = true;
+                    continue;
+                }
+                return false;
+            }
             None => continue,
         }
     }
@@ -775,11 +805,11 @@ pub async fn poll_and_extract_mirror_links_with_options(
         }
         let byse_ready_elapsed = byse_success_since.map(|t| t.elapsed());
 
-        let satisfied = is_poll_plan_satisfied_with_timing(
+        let satisfied = is_poll_plan_satisfied_with_options(
             &latest_parsed,
             done_flag,
             plan,
-            options.mkv_byse_fallback_after,
+            options,
             byse_ready_elapsed,
         );
         if satisfied {
@@ -971,4 +1001,81 @@ fn extract_next_mirrored_hop(html: &str, origin_base: &str, current_url: &str) -
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_mir(status: MirrorHostStatus) -> MirrorHostEntry {
+        MirrorHostEntry {
+            host_name: "mock".to_string(),
+            status,
+            direct_or_fetch_url: None,
+        }
+    }
+
+    #[test]
+    fn test_poll_plan_byse_absent_large_vs_pending_small() {
+        let plan = MirrorPollPlan {
+            server_priority: &["byse"],
+            expected_hosts: &["byse"],
+            download_host: None,
+        };
+        let table_without_byse = HashMap::from([
+            ("vidara".to_string(), mk_mir(MirrorHostStatus::Success)),
+            ("filemoon".to_string(), mk_mir(MirrorHostStatus::Pending)),
+        ]);
+
+        // <= 500 MB (treat_absent_after_table_load_as_failed = false): keep waiting up to 120s for Byse row
+        let opts_small = MirrorPollOptions {
+            treat_absent_after_table_load_as_failed: false,
+            ..MirrorPollOptions::default()
+        };
+        assert!(!is_poll_plan_satisfied_with_options(
+            &table_without_byse,
+            false,
+            &plan,
+            &opts_small,
+            None
+        ));
+
+        // > 500 MB (treat_absent_after_table_load_as_failed = true): stop immediately once status table loaded
+        let opts_large = MirrorPollOptions {
+            treat_absent_after_table_load_as_failed: true,
+            ..MirrorPollOptions::default()
+        };
+        assert!(is_poll_plan_satisfied_with_options(
+            &table_without_byse,
+            false,
+            &plan,
+            &opts_large,
+            None
+        ));
+
+        // <= 500 MB when Byse IS present as Pending: keep waiting until Success or Failed (or 120s timeout)
+        let table_byse_pending = HashMap::from([
+            ("byse".to_string(), mk_mir(MirrorHostStatus::Pending)),
+            ("vidara".to_string(), mk_mir(MirrorHostStatus::Success)),
+        ]);
+        assert!(!is_poll_plan_satisfied_with_options(
+            &table_byse_pending,
+            false,
+            &plan,
+            &opts_small,
+            None
+        ));
+
+        let table_byse_failed = HashMap::from([
+            ("byse".to_string(), mk_mir(MirrorHostStatus::Failed)),
+            ("vidara".to_string(), mk_mir(MirrorHostStatus::Success)),
+        ]);
+        assert!(is_poll_plan_satisfied_with_options(
+            &table_byse_failed,
+            false,
+            &plan,
+            &opts_small,
+            None
+        ));
+    }
 }

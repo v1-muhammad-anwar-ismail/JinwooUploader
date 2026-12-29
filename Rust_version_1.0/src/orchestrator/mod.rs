@@ -114,17 +114,18 @@ pub struct StreamingResolveOutcome {
 fn download_link_rank(provider: &str) -> u8 {
     match provider.to_ascii_lowercase().as_str() {
         "mirror" | "mirroruploadx" => 0,
-        "googledrive" => 1,
-        "acefile" => 2,
-        "filepress" => 3,
-        "gdshare" => 4,
+        "pixeldrain" => 1,
+        "googledrive" => 2,
+        "acefile" => 3,
+        "filepress" => 4,
+        "gdshare" => 5,
         _ => u8::MAX,
     }
 }
 
 /// Orders download links canonically:
-/// - Episode: Mirror -> Acefile -> FilePress -> GDShare
-/// - Batch: Mirror (or GoogleDrive if > 5 GiB) -> Acefile -> FilePress -> GDShare
+/// - Episode: Mirror -> Pixeldrain -> Acefile -> FilePress -> GDShare
+/// - Batch: Mirror (or GoogleDrive if > 5 GiB) -> Pixeldrain -> Acefile -> FilePress -> GDShare
 pub fn sort_download_links(links: &mut [DownloadLinkItem]) {
     links.sort_by_key(|item| download_link_rank(&item.provider));
 }
@@ -877,10 +878,12 @@ struct PreparedMediaSource {
     gdrive_url: Option<String>,
 }
 
-async fn rescue_vidara_from_mirrored(
+async fn rescue_hosts_from_mux_mirrored(
     clients: &HttpClients,
     cfg: &AppConfig,
     mirrored_to_url: &str,
+    file_size: u64,
+    want_byse: bool,
     want_vidara: bool,
     need_streams: bool,
     mirror_hosts: &mut HashMap<String, mirrored::MirrorHostEntry>,
@@ -890,39 +893,70 @@ async fn rescue_vidara_from_mirrored(
         .get("googledrive")
         .map(|e| e.status != mirrored::MirrorHostStatus::Success)
         .unwrap_or(true);
-    if !want_vidara && !need_gdrive {
+    if !want_byse && !want_vidara && !need_gdrive {
         return;
     }
-    let quick_only = !need_streams && !need_gdrive;
-    let timeout_secs = if quick_only { 12 } else { 60 };
-    let interval_secs = if quick_only { 4 } else { 6 };
-    let target_label = match (want_vidara, need_gdrive) {
-        (true, true) => "Vidara & Google Drive",
-        (true, false) => "Vidara",
-        (false, true) => "Google Drive",
-        (false, false) => return,
+
+    let mut priority_hosts: Vec<&'static str> = Vec::new();
+    let mut expected_hosts: Vec<&'static str> = Vec::new();
+    if want_byse {
+        priority_hosts.push("byse");
+        expected_hosts.push("byse");
+    }
+    if want_vidara {
+        priority_hosts.push("vidara");
+        expected_hosts.push("vidara");
+    }
+    if need_gdrive {
+        expected_hosts.push("googledrive");
+    }
+
+    let (timeout_secs, interval_secs) = if want_byse {
+        (
+            cfg.upload_settings.mirrored_poll_timeout_secs.max(2).min(120),
+            cfg.upload_settings.mirrored_poll_interval_secs.max(1).min(5),
+        )
+    } else if !need_streams && !need_gdrive {
+        (12, 4)
+    } else {
+        (60, 6)
     };
+
+    let mut target_parts: Vec<&'static str> = Vec::new();
+    if want_byse {
+        target_parts.push("Byse");
+    }
+    if want_vidara {
+        target_parts.push("Vidara");
+    }
+    if need_gdrive {
+        target_parts.push("Google Drive");
+    }
+    let target_label = target_parts.join(" & ");
     println!(
-        "  {} Mengecek cepat {} via {} (maks {}s)...",
+        "  {} Mengecek {} via {} (maks {}s{})...",
         style("[MUX->Mirrored]").cyan().bold(),
-        style(target_label).cyan(),
+        style(&target_label).cyan(),
         style(mirrored_to_url).green(),
-        timeout_secs
+        timeout_secs,
+        if want_byse && file_size > mirrored::MIRRORED_BYSE_MAX_BYTES {
+            ", >500 MB berhenti cepat jika Byse absen"
+        } else {
+            ""
+        }
     );
+
     let plan = mirrored::MirrorPollPlan {
-        server_priority: if want_vidara { &["vidara"] } else { &[] },
-        expected_hosts: match (want_vidara, need_gdrive) {
-            (true, true) => &["vidara", "googledrive"],
-            (true, false) => &["vidara"],
-            (false, true) => &["googledrive"],
-            (false, false) => &[],
-        },
+        server_priority: &priority_hosts,
+        expected_hosts: &expected_hosts,
         download_host: need_gdrive.then_some("googledrive"),
     };
     let opts = mirrored::MirrorPollOptions {
         mkv_byse_fallback_after: None,
         max_timeout_override: Some(Duration::from_secs(timeout_secs)),
         poll_interval_override: Some(Duration::from_secs(interval_secs)),
+        treat_absent_after_table_load_as_failed: want_byse
+            && file_size > mirrored::MIRRORED_BYSE_MAX_BYTES,
     };
     let origin_base = mirrored::derive_mirrored_base(cfg);
     match mirrored::poll_and_extract_mirror_links_with_options(
@@ -950,10 +984,60 @@ async fn rescue_vidara_from_mirrored(
         }
         Err(e) => {
             warnings.push(format!(
-                "Ekstrak Vidara via Mirrored.to ({}) gagal: {}",
-                mirrored_to_url, e
+                "Ekstrak {} via Mirrored.to ({}) gagal: {}",
+                target_label, mirrored_to_url, e
             ));
         }
+    }
+}
+
+async fn maybe_rescue_mux_hosts_from_mirrored(
+    clients: &HttpClients,
+    cfg: &AppConfig,
+    mux_role: mirroruploadx::MuxRole,
+    file_size: u64,
+    mirrored_to_url: Option<&str>,
+    mirror_hosts: &mut HashMap<String, mirrored::MirrorHostEntry>,
+    warnings: &mut Vec<String>,
+) {
+    let Some(m_to_url) = mirrored_to_url else {
+        return;
+    };
+    let need_gdrive = mirror_hosts
+        .get("googledrive")
+        .map(|e| e.status != mirrored::MirrorHostStatus::Success)
+        .unwrap_or(true);
+    let is_stream_role = matches!(mux_role, mirroruploadx::MuxRole::Mp4 | mirroruploadx::MuxRole::Mkv);
+    if !is_stream_role && !need_gdrive {
+        return;
+    }
+    let needed_streams = mirroruploadx::mux_needed_streams(mux_role);
+    let need_streams =
+        needed_streams > 0 && mirroruploadx::count_mux_stream_successes(mirror_hosts) < needed_streams;
+    let byse_missing = is_stream_role
+        && mirror_hosts
+            .get("byse")
+            .map(|e| e.status != mirrored::MirrorHostStatus::Success)
+            .unwrap_or(true);
+    let vidara_missing = is_stream_role
+        && mirror_hosts
+            .get("vidara")
+            .map(|e| e.status != mirrored::MirrorHostStatus::Success)
+            .unwrap_or(true);
+
+    if byse_missing || vidara_missing || need_gdrive {
+        rescue_hosts_from_mux_mirrored(
+            clients,
+            cfg,
+            m_to_url,
+            file_size,
+            byse_missing,
+            vidara_missing,
+            need_streams,
+            mirror_hosts,
+            warnings,
+        )
+        .await;
     }
 }
 
@@ -1651,32 +1735,16 @@ async fn prepare_media_source_with_reuse(
             style(&res.share_url).green(),
             format_human_size(file_size)
         );
-        let need_gdrive = mirror_hosts
-            .get("googledrive")
-            .map(|e| e.status != mirrored::MirrorHostStatus::Success)
-            .unwrap_or(true);
-        let needed_streams = mirroruploadx::mux_needed_streams(mux_role);
-        let need_streams = needed_streams > 0
-            && mirroruploadx::count_mux_stream_successes(&mirror_hosts) < needed_streams;
-        let vidara_missing = mirror_hosts
-            .get("vidara")
-            .map(|e| e.status != mirrored::MirrorHostStatus::Success)
-            .unwrap_or(true);
-        if matches!(mux_role, mirroruploadx::MuxRole::Mp4 | mirroruploadx::MuxRole::Mkv)
-            && (vidara_missing || need_gdrive)
-            && let Some(ref m_to_url) = res.mirrored_to_url
-        {
-            rescue_vidara_from_mirrored(
-                clients,
-                cfg,
-                m_to_url,
-                vidara_missing,
-                need_streams,
-                &mut mirror_hosts,
-                warnings,
-            )
-            .await;
-        }
+        maybe_rescue_mux_hosts_from_mirrored(
+            clients,
+            cfg,
+            mux_role,
+            file_size,
+            res.mirrored_to_url.as_deref(),
+            &mut mirror_hosts,
+            warnings,
+        )
+        .await;
     } else if has_mux_key && file_size <= mirroruploadx::MUX_MAX_BYTES {
         match attempt_mux_upload_with_failover_prompt(
             clients,
@@ -1717,34 +1785,18 @@ async fn prepare_media_source_with_reuse(
                     style(&res.share_url).green()
                 );
 
-                // If Vidara (or GoogleDrive) was missing in MUX and `mirroredto` already finished inside MUX,
-                // run a quick rescue check (<=12s if 3 MKV / 2 MP4 streams + GDrive already succeeded, else <=60s).
-                let need_gdrive = mirror_hosts
-                    .get("googledrive")
-                    .map(|e| e.status != mirrored::MirrorHostStatus::Success)
-                    .unwrap_or(true);
-                let needed_streams = mirroruploadx::mux_needed_streams(mux_role);
-                let need_streams = needed_streams > 0
-                    && mirroruploadx::count_mux_stream_successes(&mirror_hosts) < needed_streams;
-                let vidara_missing = mirror_hosts
-                    .get("vidara")
-                    .map(|e| e.status != mirrored::MirrorHostStatus::Success)
-                    .unwrap_or(true);
-                if matches!(mux_role, mirroruploadx::MuxRole::Mp4 | mirroruploadx::MuxRole::Mkv)
-                    && (vidara_missing || need_gdrive)
-                    && let Some(ref m_to_url) = res.mirrored_to_url
-                {
-                    rescue_vidara_from_mirrored(
-                        clients,
-                        cfg,
-                        m_to_url,
-                        vidara_missing,
-                        need_streams,
-                        &mut mirror_hosts,
-                        warnings,
-                    )
-                    .await;
-                }
+                // If Byse / Vidara (or GoogleDrive) was missing in MUX and `mirroredto` exists,
+                // check Mirrored.to (up to 120s for Byse when eligible, immediate stop if Failed / absent > 500 MB).
+                maybe_rescue_mux_hosts_from_mirrored(
+                    clients,
+                    cfg,
+                    mux_role,
+                    file_size,
+                    res.mirrored_to_url.as_deref(),
+                    &mut mirror_hosts,
+                    warnings,
+                )
+                .await;
 
                 gdrive_was_pending = false;
             }
@@ -1949,7 +2001,7 @@ async fn preload_history_download_links(
     items: &mut Vec<DownloadLinkItem>,
     warnings: &mut Vec<String>,
 ) {
-    for provider in ["Acefile", "FilePress", "GDShare"] {
+    for provider in ["Pixeldrain", "Acefile", "FilePress", "GDShare"] {
         if has_download_provider(items, provider) {
             continue;
         }
@@ -1971,12 +2023,71 @@ async fn preload_history_download_links(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn append_pixeldrain_from_mux_hosts(
+    clients: &HttpClients,
+    hist_path: &Path,
+    ouo_key: Option<&str>,
+    prep: &mut PreparedMediaSource,
+    items: &mut Vec<DownloadLinkItem>,
+    warnings: &mut Vec<String>,
+) {
+    if has_download_provider(items, "Pixeldrain") || !prep.used_mirror_upload_x {
+        return;
+    }
+    let pd_ready = prep
+        .mirror_hosts
+        .get("pixeldrain")
+        .is_some_and(|e| {
+            e.status == mirrored::MirrorHostStatus::Success && e.direct_or_fetch_url.is_some()
+        });
+    if !pd_ready
+        && let Some((ref api_base, ref api_key, ref job_id)) = prep.mux_job_ctx
+    {
+        let _ = mirroruploadx::refresh_mux_hosts_into(
+            clients,
+            api_base,
+            api_key,
+            job_id,
+            &mut prep.mirror_hosts,
+        )
+        .await;
+    }
+    if let Some(entry) = prep.mirror_hosts.get("pixeldrain")
+        && entry.status == mirrored::MirrorHostStatus::Success
+        && let Some(raw_pd) = entry
+            .direct_or_fetch_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        println!(
+            "  {} {} -> {}",
+            style("[Pixeldrain Link]").cyan().bold(),
+            style(&prep.file_name).cyan(),
+            style(raw_pd).green()
+        );
+        append_resolved_download_link(
+            clients,
+            hist_path,
+            ouo_key,
+            &prep.file_name,
+            prep.file_size,
+            "Pixeldrain",
+            raw_pd.to_string(),
+            items,
+            warnings,
+        )
+        .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn build_episode_download_group(
     clients: &HttpClients,
     cfg: &mut AppConfig,
     hist_path: &Path,
     ouo_key: Option<&str>,
-    prep: &PreparedMediaSource,
+    prep: &mut PreparedMediaSource,
     options: DriveCopyLinkOptions<'_>,
     reuse_history: bool,
     allow_interactive_fallback: bool,
@@ -1994,6 +2105,8 @@ async fn build_episode_download_group(
             raw_url: raw_m.clone(),
         });
     }
+    append_pixeldrain_from_mux_hosts(clients, hist_path, ouo_key, prep, &mut dl_items, warnings)
+        .await;
     if reuse_history {
         preload_history_download_links(
             clients,
@@ -2235,7 +2348,7 @@ pub async fn run_episode_workflow_interactive_with_reuse(
             cfg,
             hist_path,
             ouo_key.as_deref(),
-            &mkv_prep,
+            &mut mkv_prep,
             DriveCopyLinkOptions {
                 include_filepress: true,
                 pre_filepress_url: None,
@@ -2422,7 +2535,7 @@ pub async fn run_episode_workflow_interactive_with_reuse(
             cfg,
             hist_path,
             ouo_key.as_deref(),
-            &mp4_prep,
+            &mut mp4_prep,
             DriveCopyLinkOptions {
                 include_filepress: true,
                 pre_filepress_url: None,
@@ -2640,7 +2753,7 @@ async fn upload_single_batch_file(
         .last()
         .unwrap_or("Batch");
     let was_reused = pre_resolved_mux.is_some();
-    let prep = prepare_media_source_with_reuse(
+    let mut prep = prepare_media_source_with_reuse(
         clients,
         cfg,
         mp,
@@ -2667,6 +2780,8 @@ async fn upload_single_batch_file(
             raw_url: raw_m.clone(),
         });
     }
+    append_pixeldrain_from_mux_hosts(clients, hist_path, ouo_key, &mut prep, &mut items, warnings)
+        .await;
     if was_reused {
         preload_history_download_links(
             clients,
@@ -2682,7 +2797,7 @@ async fn upload_single_batch_file(
 
     if let Some(raw_gd) = &prep.gdrive_url {
         // Record GoogleDrive directly in Download Links only when MirrorUploadX/Mirrored wasn't produced
-        // (e.g. rare > 5 GiB batch), matching Download Preset: Mirror -> Acefile -> FilePress -> GDShare.
+        // (e.g. rare > 5 GiB batch), matching Download Preset: Mirror -> Pixeldrain -> Acefile -> FilePress -> GDShare.
         if prep.mirror_url.is_none() {
             let short_gd = shorten_or_warn(clients, ouo_key, raw_gd, warnings).await;
             items.push(DownloadLinkItem {
@@ -2715,9 +2830,9 @@ async fn upload_single_batch_file(
             cookie_updated = true;
         }
         items.extend(copy_items);
-        sort_download_links(&mut items);
         pending_for_file.extend(copy_pending);
     }
+    sort_download_links(&mut items);
 
     let entry = DownloadGroupEntry {
         resolution: prep.parsed.resolution.clone(),
@@ -2912,8 +3027,8 @@ pub const SERVER_2_MUX_CHAIN: &[&str] = &[
     "gdplayer",
 ];
 pub const SERVER_4_MUX_CHAIN: &[&str] = &[
-    "vidara",
     "byse",
+    "vidara",
     "streamorigin",
     "earnvids",
     "voe",
@@ -2928,8 +3043,8 @@ pub const SERVER_5_MUX_CHAIN: &[&str] = &[
     "gdplayer",
 ];
 pub const SERVER_6_MUX_CHAIN: &[&str] = &[
-    "byse",
     "vidara",
+    "byse",
     "streamorigin",
     "earnvids",
     "voe",
@@ -4071,6 +4186,7 @@ async fn poll_mirror_for_role(
         mkv_byse_fallback_after,
         max_timeout_override: None,
         poll_interval_override: None,
+        treat_absent_after_table_load_as_failed: false,
     };
     let origin_base = mirrored::derive_mirrored_base(cfg);
     mirrored::poll_and_extract_mirror_links_with_options(
@@ -4111,6 +4227,7 @@ pub async fn recheck_pending_mirror_gdrive_with_origin(
         mkv_byse_fallback_after: None,
         max_timeout_override: Some(Duration::from_secs(60)),
         poll_interval_override: Some(Duration::from_secs(10)),
+        treat_absent_after_table_load_as_failed: false,
     };
     match mirrored::poll_and_extract_mirror_links_with_options(
         clients,
