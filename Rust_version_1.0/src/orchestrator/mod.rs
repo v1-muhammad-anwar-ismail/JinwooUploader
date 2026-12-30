@@ -2238,6 +2238,9 @@ pub async fn run_episode_workflow_interactive_with_reuse(
     // - Mode Fallback Mirrored.to (Server 1-3 total): Server 2 (Vidara->Byse->Voe->GDPlayer)
     // =========================================================
     let reused_mkv_mux = reuse_plan.reused_mkv.take();
+    if cfg.get_key("Byse").is_some() {
+        byse::sync_byse_embed_domain(&clients, cfg).await;
+    }
     if let Some(mkv_path) = &job.mkv_path
         && (reuse_plan.upload_mkv || reused_mkv_mux.is_some())
     {
@@ -2888,6 +2891,9 @@ pub async fn run_batch_group_workflow_interactive_with_reuse(
 
     let reused_mkv = reuse_plan.reused_mkv.take();
     let reused_mp4 = reuse_plan.reused_mp4.take();
+    if cfg.get_key("Byse").is_some() {
+        byse::sync_byse_embed_domain(&clients, cfg).await;
+    }
 
     let mut ordered: Vec<(&str, PathBuf, Option<mirroruploadx::MuxUploadResult>)> = Vec::new();
     if let Some(mkv_path) = job.mkv_path
@@ -3481,6 +3487,35 @@ pub async fn preflight_before_auto_queue(cfg: &mut AppConfig, check_gdrive: bool
             mux_entries.len(),
             style(names.join(" -> ")).green()
         );
+    }
+
+    if cfg.get_key("Mirrored.to").is_some() {
+        println!(
+            "  {} Mirrored.to siap (mode baca link rescue + API Key fallback aktif).",
+            style("•").cyan()
+        );
+    } else {
+        println!(
+            "  {} Mirrored.to siap (mode baca link rescue publik).",
+            style("•").cyan()
+        );
+    }
+
+    if cfg.get_key("Byse").is_some() {
+        println!("  {} Memeriksa domain embed aktif Byse (API v2)...", style("•").cyan());
+        if let Some(active_byse) = byse::sync_byse_embed_domain(&clients, cfg).await {
+            println!(
+                "    {} Domain embed Byse aktif: {}",
+                style("✓").green().bold(),
+                style(active_byse).green()
+            );
+        } else {
+            println!(
+                "    {} Domain embed Byse memakai konfigurasi lokal: {}",
+                style("•").cyan(),
+                style(&cfg.embed_domains.byse).dim()
+            );
+        }
     }
 
     if check_gdrive || cfg.get_key("GoogleDrive").is_some() {

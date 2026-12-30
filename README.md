@@ -1,4 +1,4 @@
-# JinwooUploader (Rust Edition v2.0.6)
+# JinwooUploader (Rust Edition v2.0.7)
 
 CLI uploader lintas platform (**Windows & Linux**) untuk workflow **Episode (`.mkv` -> `.mp4`)** dan **Batch (`.rar`/`.zip`/arsip, `MKV` -> `MP4`)** secara otomatis dengan sistem failover multi-host dan output manifest `.json` siap pakai untuk **JinwooStream**.
 
@@ -14,6 +14,9 @@ CLI uploader lintas platform (**Windows & Linux**) untuk workflow **Episode (`.m
   - **MP4:** Server 1 (`byse -> vidara -> streamorigin -> earnvids -> voe -> gdplayer`), Server 2 (deduplikasi), Server 3 (`abyss` / Hydrax via Google Drive).
   - **MKV:** Server 4 (`byse -> vidara -> streamorigin -> earnvids -> voe -> gdplayer`), Server 5 (`streamorigin -> byse -> vidara -> earnvids -> voe -> gdplayer`), Server 6 (`vidara -> byse -> streamorigin -> earnvids -> voe -> gdplayer`).
   - **Rescue `Byse` 120s + `Mirrored.to`:** Server 1 & Server 4 menunggu `Byse` hingga **120 detik** di `MirrorUploadX`; bila gagal/timeout dan `Mirrored.to` tersedia, dicek ulang hingga **120 detik** (atau langsung skip pindah ke `Vidara` bila `Byse` absen/gagal untuk file `> 500 MB`).
+- **Dukungan Penuh Byse API v2 (`https://api.byse.sx/v2`) & Auto-Sync Domain Embed:**
+  - Direct upload Byse sudah memakai **Byse API v2** (`POST /v2/uploads`, kirim part paralel dengan retry per part & `GET state_url`) menggunakan header `Authorization: Bearer`.
+  - Secara otomatis mengecek `GET /v2/account/domain` (cache harian 24 jam) untuk memperbarui domain embed aktif (`https://byselapuix.com/e/...` dan rotasi domain selanjutnya) ke `config.json`.
 - **Preset Download Terurut:** `Mirror` (`MirrorUploadX` / `Mirrored.to`) -> `Pixeldrain` (dari hasil `MirrorUploadX`) -> `Acefile` -> `FilePress` -> `GDShare` (dengan opsi pemendek `Ouo.io`).
 - **Dukungan Lintas Platform (Windows 10/11 & Linux Native):**
   - **Dialog File/Folder/Save As:** Win32 native di Windows; `zenity` / `kdialog` / `yad` di desktop Linux (X11 & Wayland) dengan fallback input manual / drag-and-drop (`"..."`, `'\''`, `\ `, URI `file://`).

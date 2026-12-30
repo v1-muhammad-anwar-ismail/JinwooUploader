@@ -1,10 +1,12 @@
 use bytes::{BufMut, Bytes, BytesMut};
-use futures_util::Stream;
+use futures_util::{Stream, stream};
 use indicatif::ProgressBar;
 use reqwest::Body;
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::fs::File;
@@ -245,4 +247,107 @@ impl Stream for MultipartFileStream {
 
 fn escape_quotes(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+struct ChunkProgressState {
+    base_bytes: u64,
+    inflight: HashMap<u64, u64>,
+    file_size: u64,
+}
+
+/// Shared byte-level progress tracker for bounded concurrent chunk uploads.
+#[derive(Clone)]
+pub struct ChunkProgressTracker {
+    pb: Option<ProgressBar>,
+    state: Arc<Mutex<ChunkProgressState>>,
+}
+
+impl ChunkProgressTracker {
+    pub fn new(pb: Option<ProgressBar>, initial_base: u64, file_size: u64) -> Self {
+        let tracker = Self {
+            pb,
+            state: Arc::new(Mutex::new(ChunkProgressState {
+                base_bytes: initial_base,
+                inflight: HashMap::new(),
+                file_size,
+            })),
+        };
+        tracker.sync_pb();
+        tracker
+    }
+
+    fn sync_pb(&self) {
+        if let Some(ref bar) = self.pb
+            && let Ok(guard) = self.state.lock()
+        {
+            let inflight_sum: u64 = guard.inflight.values().copied().sum();
+            let pos = guard
+                .base_bytes
+                .saturating_add(inflight_sum)
+                .min(guard.file_size);
+            bar.set_position(pos);
+        }
+    }
+
+    pub fn set_lane_sent(&self, lane_id: u64, sent: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.inflight.insert(lane_id, sent);
+        }
+        self.sync_pb();
+    }
+
+    pub fn inc_lane_sent(&self, lane_id: u64, delta: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            let entry = guard.inflight.entry(lane_id).or_insert(0);
+            *entry = entry.saturating_add(delta);
+        }
+        self.sync_pb();
+    }
+
+    pub fn finish_lane_and_set_base(&self, lane_id: u64, base_bytes: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.inflight.remove(&lane_id);
+            guard.base_bytes = base_bytes;
+        }
+        self.sync_pb();
+    }
+
+    pub fn finish_lane_and_add_confirmed(&self, lane_id: u64, confirmed_delta: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.inflight.remove(&lane_id);
+            guard.base_bytes = guard.base_bytes.saturating_add(confirmed_delta);
+        }
+        self.sync_pb();
+    }
+
+    pub fn reset_base(&self, base_bytes: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.inflight.clear();
+            guard.base_bytes = base_bytes;
+        }
+        self.sync_pb();
+    }
+}
+
+/// Streams a `Bytes` slice in bounded pieces while advancing a lane's progress in `tracker`.
+pub fn stream_bytes_with_tracker(
+    data: Bytes,
+    lane_id: u64,
+    tracker: ChunkProgressTracker,
+    piece_size: usize,
+) -> impl Stream<Item = Result<Bytes, io::Error>> + Send {
+    let total = data.len();
+    stream::unfold(0usize, move |offset| {
+        let buf = data.clone();
+        let tr = tracker.clone();
+        async move {
+            if offset >= total {
+                return None;
+            }
+            let end = (offset + piece_size).min(total);
+            let slice = buf.slice(offset..end);
+            tr.inc_lane_sent(lane_id, (end - offset) as u64);
+            Some((Ok(slice), end))
+        }
+    })
 }

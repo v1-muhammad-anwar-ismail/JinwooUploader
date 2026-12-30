@@ -223,14 +223,21 @@ async fn test_byse_vidara_voe_and_ouo_mock_endpoints() {
     let base = format!("http://{}", addr);
 
     let srv = tokio::spawn(async move {
-        for _ in 0..7 {
+        for _ in 0..8 {
             let (mut sock, _) = listener.accept().await.unwrap();
-            let (first_line, _hdrs, body) = read_http_request(&mut sock).await;
-            let resp_body = if first_line.starts_with("GET /upload/server?key=bysekey") {
-                format!(r#"{{"status":200,"result":"{}/byse_up"}}"#, base_str(&addr))
-            } else if first_line.starts_with("POST /byse_up") {
-                assert!(String::from_utf8_lossy(&body).contains("hello_video_bytes"));
-                r#"{"status":200,"files":[{"filecode":"BYSE123"}]}"#.to_string()
+            let (first_line, hdrs, body) = read_http_request(&mut sock).await;
+            let resp_body = if first_line.starts_with("POST /uploads") {
+                assert!(hdrs.to_ascii_lowercase().contains("authorization: bearer bysekey"));
+                format!(
+                    r#"{{"data":{{"id":"byse_up_1","part_size":1024,"parts":1,"parts_at_once":2,"part_url":"{}/byse_part?u=byse_up_1&n={{n}}","state_url":"{}/byse_state?u=byse_up_1"}}}}"#,
+                    base_str(&addr),
+                    base_str(&addr)
+                )
+            } else if first_line.starts_with("POST /byse_part?u=byse_up_1&n=0") {
+                assert_eq!(body, b"hello_video_bytes");
+                r#"{"ok":true}"#.to_string()
+            } else if first_line.starts_with("GET /byse_state?u=byse_up_1") {
+                r#"{"state":"done","file_code":"BYSE123"}"#.to_string()
             } else if first_line.starts_with("GET /upload/server?api_key=vidkey") {
                 format!(r#"{{"status":200,"result":{{"upload_server":"{}/vid_up"}}}}"#, base_str(&addr))
             } else if first_line.starts_with("POST /vid_up") {
@@ -271,7 +278,7 @@ async fn test_byse_vidara_voe_and_ouo_mock_endpoints() {
     )
     .await
     .unwrap();
-    assert_eq!(byse_url, "https://bysewihe.com/e/BYSE123");
+    assert_eq!(byse_url, "https://byselapuix.com/e/BYSE123");
 
     let vid_url = upload_vidara_with_base(
         &clients,

@@ -62,7 +62,7 @@ pub struct EmbedDomains {
 }
 
 fn default_byse_embed() -> String {
-    "https://bysewihe.com/e".to_string()
+    "https://byselapuix.com/e".to_string()
 }
 fn default_vidara_embed() -> String {
     "https://vidaraa.cc/e".to_string()

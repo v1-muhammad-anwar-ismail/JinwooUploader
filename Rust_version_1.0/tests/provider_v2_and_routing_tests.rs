@@ -315,7 +315,7 @@ async fn test_gdshare_and_gdplayer_and_mux_embed_formatting() {
     let domains = EmbedDomains::default();
     assert_eq!(
         format_video_embed_url("byse", "https://byse.sx/d/BYSECODE1", &domains),
-        "https://bysewihe.com/e/BYSECODE1"
+        "https://byselapuix.com/e/BYSECODE1"
     );
     assert_eq!(
         format_video_embed_url("vidara", "https://vidara.so/v/VIDCODE1", &domains),
@@ -363,11 +363,20 @@ async fn test_server_chains_mux_dedup_and_gdplayer_last_resort() {
             };
             let b = base_srv.clone();
             tokio::spawn(async move {
-                let (first_line, _, _body) = read_http_request(&mut stream).await;
-                let resp = if first_line.starts_with("GET /byse/upload/server?") {
-                    http_json("200 OK", &format!(r#"{{"status":200,"result":"{}/byse_up"}}"#, b))
+                let (first_line, headers, _body) = read_http_request(&mut stream).await;
+                let resp = if first_line.starts_with("POST /byse/uploads") {
+                    assert!(headers.to_ascii_lowercase().contains("authorization: bearer byse_test"));
+                    http_json(
+                        "201 Created",
+                        &format!(
+                            r#"{{"data":{{"id":"byse_dir_1","part_size":1024,"parts":1,"parts_at_once":1,"part_url":"{}/byse_up?u=byse_dir_1&n={{n}}","state_url":"{}/byse_state?u=byse_dir_1"}}}}"#,
+                            b, b
+                        ),
+                    )
                 } else if first_line.starts_with("POST /byse_up") {
-                    http_json("200 OK", r#"{"status":200,"files":[{"filecode":"BYSE_DIRECT"}]}"#)
+                    http_json("200 OK", r#"{"ok":true}"#)
+                } else if first_line.starts_with("GET /byse_state") {
+                    http_json("200 OK", r#"{"state":"done","file_code":"BYSE_DIRECT"}"#)
                 } else if first_line.starts_with("GET /vidara/upload/server?") {
                     http_json(
                         "200 OK",
@@ -459,7 +468,7 @@ async fn test_server_chains_mux_dedup_and_gdplayer_last_resort() {
     let s1_d_byse = resolve_server_1(
         &clients, &mut cfg, &mp, &media_file, "Episode.mp4", 15, false, &hosts_all_failed, None, &mut warnings,
     ).await;
-    assert_eq!(s1_d_byse.server, Some(("byse".to_string(), "https://bysewihe.com/e/BYSE_DIRECT".to_string())));
+    assert_eq!(s1_d_byse.server, Some(("byse".to_string(), "https://byselapuix.com/e/BYSE_DIRECT".to_string())));
 
     cfg.api_keys.remove("Byse");
     let s1_d_vid = resolve_server_1(
@@ -510,7 +519,7 @@ async fn test_server_chains_mux_dedup_and_gdplayer_last_resort() {
     let s2_d_byse = resolve_server_2(
         &clients, &cfg, &mp, &media_file, "Episode.mkv", 15, false, &hosts_all_failed, None, &mut warnings,
     ).await;
-    assert_eq!(s2_d_byse.server, Some(("byse".to_string(), "https://bysewihe.com/e/BYSE_DIRECT".to_string())));
+    assert_eq!(s2_d_byse.server, Some(("byse".to_string(), "https://byselapuix.com/e/BYSE_DIRECT".to_string())));
 
     cfg.api_keys.remove("Byse");
     let s2_d_voe = resolve_server_2(
@@ -1436,13 +1445,13 @@ async fn test_mirroruploadx_resumable_polling_rescue_6_server_episode_and_failov
     assert_eq!(res.manifest.streaming_servers.len(), 5);
     assert_eq!(res.manifest.streaming_servers[0].server, "Server 1");
     assert_eq!(res.manifest.streaming_servers[0].provider, "byse");
-    assert_eq!(res.manifest.streaming_servers[0].url, "https://bysewihe.com/e/MUXBYSE1");
+    assert_eq!(res.manifest.streaming_servers[0].url, "https://byselapuix.com/e/MUXBYSE1");
     assert_eq!(res.manifest.streaming_servers[1].server, "Server 2");
     assert_eq!(res.manifest.streaming_servers[1].provider, "vidara");
     assert_eq!(res.manifest.streaming_servers[1].url, "https://vidaraa.cc/e/RESCUED_VID_MP4");
     assert_eq!(res.manifest.streaming_servers[2].server, "Server 4");
     assert_eq!(res.manifest.streaming_servers[2].provider, "byse");
-    assert_eq!(res.manifest.streaming_servers[2].url, "https://bysewihe.com/e/MUXBYSEMKV");
+    assert_eq!(res.manifest.streaming_servers[2].url, "https://byselapuix.com/e/MUXBYSEMKV");
     assert_eq!(res.manifest.streaming_servers[3].server, "Server 5");
     assert_eq!(res.manifest.streaming_servers[3].provider, "streamorigin");
     assert_eq!(res.manifest.streaming_servers[3].url, "https://embedorigin.cc/e/MUXSOMKV");
@@ -1617,11 +1626,17 @@ async fn test_mkv_vidara_unavailable_and_single_post_no_reupload_after_payload()
                     http_json("200 OK", r#"{"error":0,"link":"https://acefile.co/f/u1/ok"}"#)
                 } else if first_line.starts_with("POST /api/file") {
                     http_json("200 OK", r#"{"status":"ok","data":{"slug":"gdu1","url":"https://gdshare.org/file/gdu1"}}"#)
-                } else if first_line.starts_with("GET /upload/server?key=byse_reup") {
-                    http_json("200 OK", &format!(r#"{{"status":200,"result":"{}/byse_fail_after_100"}}"#, b))
+                } else if first_line.starts_with("POST /uploads") {
+                    http_json(
+                        "201 Created",
+                        &format!(
+                            r#"{{"data":{{"id":"byse_reup_1","part_size":2097152,"parts":1,"parts_at_once":1,"part_url":"{}/byse_fail_after_100?n={{n}}","state_url":"{}/byse_fail_state"}}}}"#,
+                            b, b
+                        ),
+                    )
                 } else if first_line.starts_with("POST /byse_fail_after_100") {
                     bh.fetch_add(1, Ordering::SeqCst);
-                    http_json("500 Internal Server Error", r#"{"status":500,"error":"post-100-fail"}"#)
+                    http_json("500 Internal Server Error", r#"{"error":{"code":"internal","message":"post-100-fail"}}"#)
                 } else {
                     gh.fetch_add(1, Ordering::SeqCst);
                     http_json("500 Internal Server Error", r#"{"unexpected":true}"#)
@@ -2611,12 +2626,12 @@ async fn test_server_1_4_byse_mirrored_rescue_large_file_skip_and_pixeldrain_ouo
     assert_eq!(res.manifest.streaming_servers.len(), 5);
     assert_eq!(res.manifest.streaming_servers[0].server, "Server 1");
     assert_eq!(res.manifest.streaming_servers[0].provider, "byse");
-    assert_eq!(res.manifest.streaming_servers[0].url, "https://bysewihe.com/e/RESCUED_BYSE_MP4");
+    assert_eq!(res.manifest.streaming_servers[0].url, "https://byselapuix.com/e/RESCUED_BYSE_MP4");
     assert_eq!(res.manifest.streaming_servers[1].server, "Server 2");
     assert_eq!(res.manifest.streaming_servers[1].provider, "vidara");
     assert_eq!(res.manifest.streaming_servers[2].server, "Server 4");
     assert_eq!(res.manifest.streaming_servers[2].provider, "byse");
-    assert_eq!(res.manifest.streaming_servers[2].url, "https://bysewihe.com/e/RESCUED_BYSE_MKV");
+    assert_eq!(res.manifest.streaming_servers[2].url, "https://byselapuix.com/e/RESCUED_BYSE_MKV");
     assert_eq!(res.manifest.streaming_servers[3].server, "Server 5");
     assert_eq!(res.manifest.streaming_servers[3].provider, "streamorigin");
     assert_eq!(res.manifest.streaming_servers[4].server, "Server 6");

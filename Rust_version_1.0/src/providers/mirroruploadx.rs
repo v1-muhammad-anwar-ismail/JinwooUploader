@@ -1,16 +1,15 @@
 use crate::config::{AppConfig, EmbedDomains, UploadSettings};
 use crate::core::http::{HttpClients, run_future_with_upload_watchdog};
+use crate::core::multipart::{ChunkProgressTracker, stream_bytes_with_tracker};
 use crate::core::state::ResumableUploadState;
 use crate::providers::mirrored::{MirrorHostEntry, MirrorHostStatus};
 use crate::providers::{byse, is_server_outage_status, vidara, voe};
 use bytes::Bytes;
 use console::style;
-use futures_util::stream;
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::task::JoinSet;
@@ -1606,99 +1605,6 @@ fn is_mux_poll_satisfied(
     true
 }
 
-struct MuxChunkProgressState {
-    base_bytes: u64,
-    inflight: HashMap<u64, u64>,
-    file_size: u64,
-}
-
-#[derive(Clone)]
-struct MuxChunkProgressTracker {
-    pb: Option<ProgressBar>,
-    state: Arc<Mutex<MuxChunkProgressState>>,
-}
-
-impl MuxChunkProgressTracker {
-    fn new(pb: Option<ProgressBar>, initial_base: u64, file_size: u64) -> Self {
-        let tracker = Self {
-            pb,
-            state: Arc::new(Mutex::new(MuxChunkProgressState {
-                base_bytes: initial_base,
-                inflight: HashMap::new(),
-                file_size,
-            })),
-        };
-        tracker.sync_pb();
-        tracker
-    }
-
-    fn sync_pb(&self) {
-        if let Some(ref bar) = self.pb
-            && let Ok(guard) = self.state.lock()
-        {
-            let inflight_sum: u64 = guard.inflight.values().copied().sum();
-            let pos = guard
-                .base_bytes
-                .saturating_add(inflight_sum)
-                .min(guard.file_size);
-            bar.set_position(pos);
-        }
-    }
-
-    fn set_lane_sent(&self, start: u64, sent: u64) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.inflight.insert(start, sent);
-        }
-        self.sync_pb();
-    }
-
-    fn inc_lane_sent(&self, start: u64, delta: u64) {
-        if let Ok(mut guard) = self.state.lock() {
-            let entry = guard.inflight.entry(start).or_insert(0);
-            *entry = entry.saturating_add(delta);
-        }
-        self.sync_pb();
-    }
-
-    fn finish_lane_and_set_base(&self, start: u64, base_bytes: u64) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.inflight.remove(&start);
-            guard.base_bytes = base_bytes;
-        }
-        self.sync_pb();
-    }
-
-    fn reset_base(&self, base_bytes: u64) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.inflight.clear();
-            guard.base_bytes = base_bytes;
-        }
-        self.sync_pb();
-    }
-}
-
-fn stream_chunk_with_tracker(
-    data: Bytes,
-    start: u64,
-    tracker: MuxChunkProgressTracker,
-    piece_size: usize,
-) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send {
-    let total = data.len();
-    stream::unfold(0usize, move |offset| {
-        let buf = data.clone();
-        let tr = tracker.clone();
-        async move {
-            if offset >= total {
-                return None;
-            }
-            let end = (offset + piece_size).min(total);
-            let slice = buf.slice(offset..end);
-            tr.inc_lane_sent(start, (end - offset) as u64);
-            Some((Ok(slice), end))
-        }
-    })
-}
-
 enum MuxChunkOutcome {
     Reply(SessionStatusData),
     CompletedByResync(SessionStatusData),
@@ -1785,7 +1691,7 @@ async fn upload_single_mux_chunk_with_retries(
     start: u64,
     len: usize,
     max_retries: u32,
-    tracker: MuxChunkProgressTracker,
+    tracker: ChunkProgressTracker,
 ) -> anyhow::Result<(u64, usize, MuxChunkOutcome)> {
     let mut file = tokio::fs::File::open(&file_path).await?;
     file.seek(std::io::SeekFrom::Start(start)).await?;
@@ -1798,7 +1704,7 @@ async fn upload_single_mux_chunk_with_retries(
     for attempt in 1..=max_retries {
         tracker.set_lane_sent(start, 0);
         let body_stream =
-            stream_chunk_with_tracker(chunk_bytes.clone(), start, tracker.clone(), 64 * 1024);
+            stream_bytes_with_tracker(chunk_bytes.clone(), start, tracker.clone(), 64 * 1024);
 
         let send_res = clients
             .upload
@@ -1912,7 +1818,7 @@ async fn upload_mux_chunks_concurrent(
     let mut join_set: JoinSet<anyhow::Result<(u64, usize, MuxChunkOutcome)>> = JoinSet::new();
 
     advance_confirmed_prefix(&mut confirmed, &mut ahead_set, chunk_size, file_size);
-    let tracker = MuxChunkProgressTracker::new(
+    let tracker = ChunkProgressTracker::new(
         pb.cloned(),
         compute_progress_base(confirmed, &ahead_set, chunk_size, file_size),
         file_size,
