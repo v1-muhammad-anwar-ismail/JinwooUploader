@@ -14,7 +14,7 @@ use jinwoo_uploader::orchestrator::{
     convert_pending_drive_copies_for_manifest, episode_job_label, expand_dragged_any_files,
     expand_dragged_video_inputs, expand_folder_any_inputs, expand_folder_video_inputs,
     pair_batch_files, pair_episode_files, preflight_before_auto_queue, print_batch_banner,
-    print_episode_banner, prompt_and_save_web_session_cookie,
+    print_episode_banner, print_mux_quota_summary, prompt_and_save_web_session_cookie,
     resolve_mux_dashboard_reuse_plan_cli, run_batch_group_workflow_interactive_with_reuse,
     run_episode_workflow_interactive_with_reuse,
 };
@@ -98,7 +98,7 @@ async fn run_cli() -> anyhow::Result<()> {
         );
         println!(
             "{}",
-            style("   JINWOO UPLOADER v2.0.7  •  RUST EDITION")
+            style("   JINWOO UPLOADER v2.0.8  •  RUST EDITION")
                 .cyan()
                 .bold()
         );
@@ -174,6 +174,7 @@ async fn choose_execution_mode(
         preflight_before_auto_queue(cfg, check_gdrive_preflight).await?;
         Ok(ExecutionMode::AutoSaveDir(out_dir))
     } else {
+        print_mux_quota_summary(cfg).await;
         Ok(ExecutionMode::ManualDialog)
     }
 }

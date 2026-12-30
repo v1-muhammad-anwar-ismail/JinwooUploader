@@ -1,4 +1,4 @@
-# JinwooUploader (Rust Edition v2.0.7)
+# JinwooUploader (Rust Edition v2.0.8)
 
 CLI uploader lintas platform (**Windows & Linux**) untuk workflow **Episode (`.mkv` -> `.mp4`)** dan **Batch (`.rar`/`.zip`/arsip, `MKV` -> `MP4`)** secara otomatis dengan sistem failover multi-host dan output manifest `.json` siap pakai untuk **JinwooStream**.
 
@@ -7,6 +7,7 @@ CLI uploader lintas platform (**Windows & Linux**) untuk workflow **Episode (`.m
 - **Integrasi `MirrorUploadX` + Resumable Chunked Upload (maks 5 GiB):**
   - Mendukung upload chunk paralel (`LANES = 3` mengikuti `maxChunksAhead`), retry otomatis gangguan `5xx`/`502`, serta resume otomatis jika koneksi putus.
   - Deteksi otomatis 2 file teratas di Dashboard `MirrorUploadX` sebelum upload dimulai untuk mencegah re-upload file yang sudah selesai (menghemat kuota upload & melanjutkan pasangan MKV/MP4 yang tersisa).
+  - Pemeriksaan sesi (`Mode Otomatis` & `Mode Manual`) menampilkan **sisa kuota real-time tiap akun** (`GET /api/v1/upload-sessions/quota`) lengkap dengan estimasi **`nextFileSlotAt` dalam WIB** sebelum upload berjalan.
   - Menampilkan status distribusi tiap host secara *real-time* di CLI.
   - Otomatis menyertakan `mirroredto` (`Mirrored.to`) untuk file `<= 1 GiB` sebagai rescue `Vidara` bila `MirrorUploadX` gagal di host tersebut.
   - Rotasi key otomatis (`MirrorUploadX` -> `MirrorUploadXBackup` -> akun dinamis seperti `MirrorUploaderXBackup_3`), prompt tambah akun baru + checklist setup Koneksi/Ouo.io saat kuota habis (Mode Manual), serta **konfirmasi failover ke `Mirrored.to` (Mode 3 Server)**.

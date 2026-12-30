@@ -5,6 +5,7 @@ use crate::core::state::ResumableUploadState;
 use crate::providers::mirrored::{MirrorHostEntry, MirrorHostStatus};
 use crate::providers::{byse, is_server_outage_status, vidara, voe};
 use bytes::Bytes;
+use chrono::{DateTime, Datelike, FixedOffset, Timelike};
 use console::style;
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,50 @@ pub struct MuxDashboardTopEntry {
 struct FilesListData {
     #[serde(default)]
     items: Vec<MuxDashboardFile>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MuxQuotaLimits {
+    #[serde(default)]
+    pub max_file_bytes: u64,
+    #[serde(default)]
+    pub max_daily_files: u64,
+    #[serde(default)]
+    pub max_concurrent_uploads: u64,
+    #[serde(default)]
+    pub max_mirrors_per_file: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MuxQuotaUsage {
+    #[serde(default)]
+    pub files_today: u64,
+    #[serde(default)]
+    pub active_uploads: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MuxQuotaRemaining {
+    #[serde(default)]
+    pub files_today: u64,
+    #[serde(default)]
+    pub concurrent_uploads: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MuxUploadQuotaData {
+    #[serde(default)]
+    pub limits: MuxQuotaLimits,
+    #[serde(default)]
+    pub usage: MuxQuotaUsage,
+    #[serde(default)]
+    pub remaining: MuxQuotaRemaining,
+    #[serde(default)]
+    pub next_file_slot_at: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -921,6 +966,132 @@ fn merge_mux_mirror_entry(
         );
     }
     newly_succeeded
+}
+
+/// Fetches real-time upload limits, usage, remaining slots, and `nextFileSlotAt`
+/// from `GET /api/v1/upload-sessions/quota`.
+pub async fn fetch_mux_upload_quota_with_base(
+    clients: &HttpClients,
+    api_base: &str,
+    api_key: &str,
+) -> anyhow::Result<MuxUploadQuotaData> {
+    let url = format!("{}/api/v1/upload-sessions/quota", api_base.trim_end_matches('/'));
+    let resp = clients
+        .control
+        .get(&url)
+        .header("x-api-key", api_key)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let err_body = parse_mux_error_envelope(&text, status);
+        anyhow::bail!(
+            "HTTP {}: {} ({})",
+            status.as_u16(),
+            err_body.code,
+            err_body.message
+        );
+    }
+    let parsed: MuxEnvelope<MuxUploadQuotaData> = serde_json::from_str(&text)
+        .map_err(|e| anyhow::anyhow!("Gagal parse JSON quota MUX: {} ({})", e, text))?;
+    parsed
+        .data
+        .filter(|_| parsed.success)
+        .ok_or_else(|| anyhow::anyhow!("Data kuota MirrorUploadX kosong"))
+}
+
+/// Fetches real-time `/upload-sessions/quota` statuses for all configured MirrorUploadX keys in priority order.
+pub async fn fetch_all_mux_account_quotas(
+    clients: &HttpClients,
+    cfg: &AppConfig,
+) -> Vec<(String, Result<MuxUploadQuotaData, String>)> {
+    let api_base = derive_mux_api_base(cfg);
+    let entries = derive_mux_key_entries(cfg);
+    let mut results = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let res = fetch_mux_upload_quota_with_base(clients, &api_base, &entry.api_key)
+            .await
+            .map_err(|e| e.to_string());
+        results.push((entry.name, res));
+    }
+    results
+}
+
+/// Converts an RFC3339/ISO-8601 UTC timestamp (e.g. `2026-12-30T04:07:47.915Z`)
+/// into Indonesian WIB (`UTC+7`) display, e.g. `30 Des 11:07:47 WIB`.
+pub fn format_utc_iso_to_wib(raw_iso: &str) -> Option<String> {
+    let dt = DateTime::parse_from_rfc3339(raw_iso.trim()).ok()?;
+    let wib_offset = FixedOffset::east_opt(7 * 3600)?;
+    let wib = dt.with_timezone(&wib_offset);
+    let month_id = match wib.month() {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "Mei",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Agu",
+        9 => "Sep",
+        10 => "Okt",
+        11 => "Nov",
+        12 => "Des",
+        _ => return None,
+    };
+    Some(format!(
+        "{:02} {} {:02}:{:02}:{:02} WIB",
+        wib.day(),
+        month_id,
+        wib.hour(),
+        wib.minute(),
+        wib.second()
+    ))
+}
+
+/// Formats one MirrorUploadX account's real-time quota status cleanly for display & testing.
+pub fn format_mux_quota_summary(account_name: &str, quota: &MuxUploadQuotaData) -> String {
+    let used_part = if quota.usage.active_uploads > 0 {
+        format!(
+            "terpakai {} + {} aktif",
+            quota.usage.files_today, quota.usage.active_uploads
+        )
+    } else {
+        format!("terpakai {}", quota.usage.files_today)
+    };
+    let next_wib = quota
+        .next_file_slot_at
+        .as_deref()
+        .and_then(format_utc_iso_to_wib);
+
+    if quota.remaining.files_today == 0 {
+        if let Some(wib) = next_wib {
+            format!(
+                "{}: PENUH 0/{} ({}) | slot berikutnya {}",
+                account_name, quota.limits.max_daily_files, used_part, wib
+            )
+        } else {
+            format!(
+                "{}: PENUH 0/{} ({})",
+                account_name, quota.limits.max_daily_files, used_part
+            )
+        }
+    } else if let Some(wib) = next_wib {
+        format!(
+            "{}: sisa {}/{} ({}) | slot +1 terbuka {}",
+            account_name,
+            quota.remaining.files_today,
+            quota.limits.max_daily_files,
+            used_part,
+            wib
+        )
+    } else {
+        format!(
+            "{}: sisa {}/{} ({})",
+            account_name, quota.remaining.files_today, quota.limits.max_daily_files, used_part
+        )
+    }
 }
 
 /// Fetches the newest `limit` files shown on a MirrorUploadX account's dashboard (`/api/v1/files`).
@@ -2439,5 +2610,57 @@ mod tests {
             &slugs,
             Duration::from_secs(45)
         ));
+    }
+
+    #[test]
+    fn test_format_mux_quota_summary_and_wib_conversion() {
+        assert_eq!(
+            format_utc_iso_to_wib("2026-12-30T04:07:47.915Z").as_deref(),
+            Some("30 Des 11:07:47 WIB")
+        );
+        // Cross-day UTC -> WIB check (18:30 UTC Dec 30 = 01:30 WIB Dec 31)
+        assert_eq!(
+            format_utc_iso_to_wib("2026-12-30T18:30:05Z").as_deref(),
+            Some("31 Des 01:30:05 WIB")
+        );
+
+        let full_quota = MuxUploadQuotaData {
+            limits: MuxQuotaLimits {
+                max_file_bytes: 5_368_709_120,
+                max_daily_files: 100,
+                max_concurrent_uploads: 10,
+                max_mirrors_per_file: 50,
+            },
+            usage: MuxQuotaUsage {
+                files_today: 100,
+                active_uploads: 0,
+            },
+            remaining: MuxQuotaRemaining {
+                files_today: 0,
+                concurrent_uploads: 10,
+            },
+            next_file_slot_at: Some("2026-12-30T04:07:47.915Z".to_string()),
+        };
+        assert_eq!(
+            format_mux_quota_summary("MirrorUploadX", &full_quota),
+            "MirrorUploadX: PENUH 0/100 (terpakai 100) | slot berikutnya 30 Des 11:07:47 WIB"
+        );
+
+        let backup_quota = MuxUploadQuotaData {
+            limits: full_quota.limits.clone(),
+            usage: MuxQuotaUsage {
+                files_today: 7,
+                active_uploads: 1,
+            },
+            remaining: MuxQuotaRemaining {
+                files_today: 92,
+                concurrent_uploads: 9,
+            },
+            next_file_slot_at: None,
+        };
+        assert_eq!(
+            format_mux_quota_summary("MirrorUploadXBackup", &backup_quota),
+            "MirrorUploadXBackup: sisa 92/100 (terpakai 7 + 1 aktif)"
+        );
     }
 }

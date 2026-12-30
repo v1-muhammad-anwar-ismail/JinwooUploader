@@ -3469,17 +3469,74 @@ pub fn prompt_and_save_acefile_cookie(cfg: &mut AppConfig, prompt_text: &str) ->
     prompt_and_save_web_session_cookie(cfg, WebSessionField::Acefile, prompt_text)
 }
 
+fn print_mux_quota_lines(statuses: &[(String, Result<mirroruploadx::MuxUploadQuotaData, String>)]) {
+    for (name, res) in statuses {
+        match res {
+            Ok(q) => {
+                let summary = mirroruploadx::format_mux_quota_summary(name, q);
+                if q.remaining.files_today > 0 {
+                    println!("    {} {}", style("✓").green().bold(), style(summary).green());
+                } else {
+                    println!("    {} {}", style("⚠").yellow().bold(), style(summary).yellow());
+                }
+            }
+            Err(e) => {
+                println!(
+                    "    {} {}: gagal cek kuota real-time ({})",
+                    style("⚠").yellow().bold(),
+                    style(name).cyan(),
+                    e
+                );
+            }
+        }
+    }
+}
+
+/// Fetches & displays real-time `/upload-sessions/quota` statuses for Manual mode.
+pub async fn print_mux_quota_summary(cfg: &AppConfig) {
+    let mux_entries = mirroruploadx::derive_mux_key_entries(cfg);
+    if mux_entries.is_empty() {
+        return;
+    }
+    let Ok(clients) = HttpClients::new(&cfg.upload_settings) else {
+        return;
+    };
+    let names: Vec<&str> = mux_entries.iter().map(|e| e.name.as_str()).collect();
+    println!(
+        "\n{}",
+        style("=== PEMERIKSAAN KUOTA MIRRORUPLOADX ===").cyan().bold()
+    );
+    println!(
+        "  {} Akun MirrorUploadX siap ({}): {}",
+        style("•").cyan(),
+        mux_entries.len(),
+        style(names.join(" -> ")).green()
+    );
+    let statuses = mirroruploadx::fetch_all_mux_account_quotas(&clients, cfg).await;
+    print_mux_quota_lines(&statuses);
+}
+
 /// Validates Google Drive token & Drive-copy session cookies (`Acefile`)
 /// upfront before starting an unattended Auto/Sleep upload queue.
 pub async fn preflight_before_auto_queue(cfg: &mut AppConfig, check_gdrive: bool) -> anyhow::Result<()> {
     let clients = HttpClients::new(&cfg.upload_settings)?;
+    preflight_before_auto_queue_with_clients(&clients, cfg, check_gdrive)
+        .await
+        .map(|_| ())
+}
+
+pub async fn preflight_before_auto_queue_with_clients(
+    clients: &HttpClients,
+    cfg: &mut AppConfig,
+    check_gdrive: bool,
+) -> anyhow::Result<Vec<(String, Result<mirroruploadx::MuxUploadQuotaData, String>)>> {
     println!(
         "\n{}",
         style("=== PEMERIKSAAN SESI SEBELUM MODE OTOMATIS (TINGGAL TIDUR) ===").cyan().bold()
     );
 
     let mux_entries = mirroruploadx::derive_mux_key_entries(cfg);
-    if !mux_entries.is_empty() {
+    let mux_quotas = if !mux_entries.is_empty() {
         let names: Vec<&str> = mux_entries.iter().map(|e| e.name.as_str()).collect();
         println!(
             "  {} Akun MirrorUploadX siap ({}): {}",
@@ -3487,7 +3544,12 @@ pub async fn preflight_before_auto_queue(cfg: &mut AppConfig, check_gdrive: bool
             mux_entries.len(),
             style(names.join(" -> ")).green()
         );
-    }
+        let statuses = mirroruploadx::fetch_all_mux_account_quotas(clients, cfg).await;
+        print_mux_quota_lines(&statuses);
+        statuses
+    } else {
+        Vec::new()
+    };
 
     if cfg.get_key("Mirrored.to").is_some() {
         println!(
@@ -3503,7 +3565,7 @@ pub async fn preflight_before_auto_queue(cfg: &mut AppConfig, check_gdrive: bool
 
     if cfg.get_key("Byse").is_some() {
         println!("  {} Memeriksa domain embed aktif Byse (API v2)...", style("•").cyan());
-        if let Some(active_byse) = byse::sync_byse_embed_domain(&clients, cfg).await {
+        if let Some(active_byse) = byse::sync_byse_embed_domain(clients, cfg).await {
             println!(
                 "    {} Domain embed Byse aktif: {}",
                 style("✓").green().bold(),
@@ -3520,7 +3582,7 @@ pub async fn preflight_before_auto_queue(cfg: &mut AppConfig, check_gdrive: bool
 
     if check_gdrive || cfg.get_key("GoogleDrive").is_some() {
         println!("  {} Memeriksa token Google Drive...", style("•").cyan());
-        match gdrive::ensure_valid_session(&clients, cfg).await {
+        match gdrive::ensure_valid_session(clients, cfg).await {
             Ok(()) => println!("    {} Token Google Drive aktif.", style("✓").green().bold()),
             Err(e) => println!("    {} Pemeriksaan Google Drive: {}", style("⚠").yellow(), e),
         }
@@ -3555,7 +3617,7 @@ pub async fn preflight_before_auto_queue(cfg: &mut AppConfig, check_gdrive: bool
         }
 
         println!("  {} Memeriksa sesi cookie {}...", style("•").cyan(), name);
-        match provider.verify_and_refresh(&clients, cfg).await {
+        match provider.verify_and_refresh(clients, cfg).await {
             Ok(refreshed) => {
                 if refreshed {
                     println!(
@@ -3587,7 +3649,7 @@ pub async fn preflight_before_auto_queue(cfg: &mut AppConfig, check_gdrive: bool
                         );
                         break;
                     }
-                    match provider.verify_and_refresh(&clients, cfg).await {
+                    match provider.verify_and_refresh(clients, cfg).await {
                         Ok(_) => {
                             println!(
                                 "    {} Sesi {} terverifikasi aktif! Aman untuk ditinggal tidur.",
@@ -3626,7 +3688,7 @@ pub async fn preflight_before_auto_queue(cfg: &mut AppConfig, check_gdrive: bool
         }
     }
 
-    Ok(())
+    Ok(mux_quotas)
 }
 
 /// Converts any previously-unconverted Google Drive links inside `manifest` using the current

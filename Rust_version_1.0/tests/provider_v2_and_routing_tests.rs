@@ -2724,3 +2724,81 @@ async fn test_server_1_4_byse_mirrored_rescue_large_file_skip_and_pixeldrain_ouo
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn test_preflight_mux_real_time_quota_and_wib_slot_display() {
+    use jinwoo_uploader::orchestrator::preflight_before_auto_queue_with_clients;
+    use jinwoo_uploader::providers::mirroruploadx::format_mux_quota_summary;
+
+    let guard = TempDirGuard::new("jinwoo_preflight_quota");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{}", addr);
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let (first_line, headers, _body) = read_http_request(&mut stream).await;
+                let resp = if first_line.starts_with("GET /api/v1/upload-sessions/quota") {
+                    let hlow = headers.to_ascii_lowercase();
+                    if hlow.contains("x-api-key: key_primary_full") {
+                        http_json(
+                            "200 OK",
+                            r#"{"success":true,"data":{"limits":{"maxFileBytes":5368709120,"maxDailyFiles":100,"maxConcurrentUploads":10,"maxMirrorsPerFile":50},"usage":{"filesToday":100,"activeUploads":0},"remaining":{"filesToday":0,"concurrentUploads":10},"nextFileSlotAt":"2026-12-30T04:07:47.915Z"}}"#,
+                        )
+                    } else if hlow.contains("x-api-key: key_backup_ok") {
+                        http_json(
+                            "200 OK",
+                            r#"{"success":true,"data":{"limits":{"maxFileBytes":5368709120,"maxDailyFiles":100,"maxConcurrentUploads":10,"maxMirrorsPerFile":50},"usage":{"filesToday":7,"activeUploads":1},"remaining":{"filesToday":92,"concurrentUploads":9},"nextFileSlotAt":null}}"#,
+                        )
+                    } else {
+                        http_json("401 Unauthorized", r#"{"success":false,"error":{"code":"INVALID_API_KEY","message":"bad key"}}"#)
+                    }
+                } else if first_line.starts_with("GET /ace") {
+                    http_json("200 OK", r#"{"html":"ok"}"#)
+                } else if first_line.starts_with("POST /ace") {
+                    http_json("200 OK", r#"{"error":0,"token":"fresh_ace_tok"}"#)
+                } else {
+                    http_json("404 Not Found", r#"{}"#)
+                };
+                let _ = stream.write_all(&resp).await;
+            });
+        }
+    });
+
+    let mut cfg = AppConfig::default();
+    cfg.loaded_config_path = Some(guard.0.join("nonexistent_test_cfg.json"));
+    cfg.upload_settings.force_ipv4 = false;
+    cfg.set_key("MirrorUploadX", "key_primary_full");
+    cfg.set_key("MirrorUploadXBackup", "key_backup_ok");
+    cfg.set_key("MirrorUploadXApiBase", &base);
+    cfg.set_key("AcefileRemoteEndpoint", &format!("{}/ace", base));
+    cfg.web_sessions.acefile_cookie = "ps_sess=ACE; ace_csrf=CSRF".to_string();
+
+    let clients = HttpClients::new_no_proxy(&cfg.upload_settings).unwrap();
+    let statuses = preflight_before_auto_queue_with_clients(&clients, &mut cfg, false)
+        .await
+        .unwrap();
+
+    assert_eq!(statuses.len(), 2);
+    assert_eq!(statuses[0].0, "MirrorUploadX");
+    let q0 = statuses[0].1.as_ref().unwrap();
+    assert_eq!(q0.remaining.files_today, 0);
+    assert_eq!(
+        format_mux_quota_summary(&statuses[0].0, q0),
+        "MirrorUploadX: PENUH 0/100 (terpakai 100) | slot berikutnya 30 Des 11:07:47 WIB"
+    );
+
+    assert_eq!(statuses[1].0, "MirrorUploadXBackup");
+    let q1 = statuses[1].1.as_ref().unwrap();
+    assert_eq!(q1.remaining.files_today, 92);
+    assert_eq!(
+        format_mux_quota_summary(&statuses[1].0, q1),
+        "MirrorUploadXBackup: sisa 92/100 (terpakai 7 + 1 aktif)"
+    );
+
+    srv.abort();
+}
